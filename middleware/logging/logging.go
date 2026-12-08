@@ -19,35 +19,40 @@ type Redacter interface {
 	Redact() string
 }
 
-// Server is an server logging middleware.
+// Server is a server logging middleware.
 func Server(logger *slog.Logger) middleware.Middleware {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return func(handler middleware.Handler) middleware.Handler {
 		return func(ctx context.Context, req any) (reply any, err error) {
+			startTime := time.Now()
+			reply, err = handler(ctx, req)
+			level := slog.LevelInfo
+			if err != nil {
+				level = slog.LevelError
+			}
+			if !logger.Enabled(ctx, level) {
+				return
+			}
+
 			var (
-				code      int32
+				code      = int32(status.FromGRPCCode(codes.OK))
 				reason    string
 				kind      string
 				operation string
 			)
-
-			// default code
-			code = int32(status.FromGRPCCode(codes.OK))
-
-			startTime := time.Now()
 			if info, ok := transport.FromServerContext(ctx); ok {
 				kind = info.Kind().String()
 				operation = info.Operation()
 			}
-			reply, err = handler(ctx, req)
 			if se := errors.FromError(err); se != nil {
 				code = se.Code
 				reason = se.Reason
 			}
-			level, stack := extractError(err)
-			attrs := []slog.Attr{
+			_, stack := extractError(err)
+			attrs := make([]slog.Attr, 0, 9)
+			attrs = append(attrs,
 				slog.String("kind", "server"),
 				slog.String("component", kind),
 				slog.String("operation", operation),
@@ -55,10 +60,10 @@ func Server(logger *slog.Logger) middleware.Middleware {
 				slog.Int64("code", int64(code)),
 				slog.String("reason", reason),
 				slog.Float64("latency", time.Since(startTime).Seconds()),
-			}
+			)
 			if err != nil {
 				attrs = append(attrs, slog.Any("error", err))
-				if stack != "" {
+				if stack != "" && stack != err.Error() {
 					attrs = append(attrs, slog.String("stack", stack))
 				}
 			}
@@ -75,28 +80,33 @@ func Client(logger *slog.Logger) middleware.Middleware {
 	}
 	return func(handler middleware.Handler) middleware.Handler {
 		return func(ctx context.Context, req any) (reply any, err error) {
+			startTime := time.Now()
+			reply, err = handler(ctx, req)
+			level := slog.LevelInfo
+			if err != nil {
+				level = slog.LevelError
+			}
+			if !logger.Enabled(ctx, level) {
+				return
+			}
+
 			var (
-				code      int32
+				code      = int32(status.FromGRPCCode(codes.OK))
 				reason    string
 				kind      string
 				operation string
 			)
-
-			// default code
-			code = int32(status.FromGRPCCode(codes.OK))
-
-			startTime := time.Now()
 			if info, ok := transport.FromClientContext(ctx); ok {
 				kind = info.Kind().String()
 				operation = info.Operation()
 			}
-			reply, err = handler(ctx, req)
 			if se := errors.FromError(err); se != nil {
 				code = se.Code
 				reason = se.Reason
 			}
-			level, stack := extractError(err)
-			attrs := []slog.Attr{
+			_, stack := extractError(err)
+			attrs := make([]slog.Attr, 0, 9)
+			attrs = append(attrs,
 				slog.String("kind", "client"),
 				slog.String("component", kind),
 				slog.String("operation", operation),
@@ -104,10 +114,10 @@ func Client(logger *slog.Logger) middleware.Middleware {
 				slog.Int64("code", int64(code)),
 				slog.String("reason", reason),
 				slog.Float64("latency", time.Since(startTime).Seconds()),
-			}
+			)
 			if err != nil {
 				attrs = append(attrs, slog.Any("error", err))
-				if stack != "" {
+				if stack != "" && stack != err.Error() {
 					attrs = append(attrs, slog.String("stack", stack))
 				}
 			}

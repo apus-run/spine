@@ -22,18 +22,21 @@ type {{.ServiceType}}HTTPServer interface {
 
 func Register{{$svrType}}HTTPServer(s *http.Server, srv {{$svrType}}HTTPServer) {
 	r := s.Route("/")
-	{{- range .Groups}}
-	r.HandleBindings({{printf "%q" .Method}}, {{printf "%q" .Pattern}}{{range .Bindings}},
-		http.RouteBinding{
-			Template: {{printf "%q" .PathTemplate}},
-			{{- if .Action}}
-			Action: {{printf "%q" .Action}},
+	{{- range .Methods}}
+	r.HandleBindings({{printf "%q" .RegisterMethod}}, {{printf "%q" .Path}}, http.RouteBinding{
+		Template: {{printf "%q" .PathTemplate}},
+		{{- if .Action}}
+		Action: {{printf "%q" .Action}},
+		{{- end}}
+		{{- if .Vars}}
+		Bindings: []http.PathBinding{
+			{{- range .Vars}}
+			{Field: {{printf "%q" .Field}}, Segments: {{printf "%#v" .Segments}}, Wildcards: {{printf "%#v" .Wildcards}}},
 			{{- end}}
-			{{- if .BindingsCode}}
-			Bindings: {{.BindingsCode}},
-			{{- end}}
-			Handler: _{{$svrType}}_{{.Name}}{{.Num}}_HTTP_Handler(srv),
-		}{{end}})
+		},
+		{{- end}}
+		Handler: _{{$svrType}}_{{.Name}}{{.Num}}_HTTP_Handler(srv),
+	})
 	{{- end}}
 }
 
@@ -113,9 +116,7 @@ func _{{$svrType}}_{{.Name}}{{.Num}}_HTTP_Handler(srv {{$svrType}}HTTPServer) fu
 		}
 		{{- end}}
 		{{- if .HasVars}}
-		if err := ctx.BindVars(&in); err != nil {
-			return err
-		}
+		{{template "bindPath" .}}
 		{{- end}}
 		stream := http.NewServerSentEventServerStream(ctx)
 		http.SetOperation(ctx,Operation{{$svrType}}{{.OriginalName}})
@@ -142,9 +143,7 @@ func _{{$svrType}}_{{.Name}}{{.Num}}_HTTP_Handler(srv {{$svrType}}HTTPServer) fu
 		}
 		{{- end}}
 		{{- if .HasVars}}
-		if err := ctx.BindVars(&in); err != nil {
-			return err
-		}
+		{{template "bindPath" .}}
 		{{- end}}
 		http.SetOperation(ctx,Operation{{$svrType}}{{.OriginalName}})
 		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
@@ -408,3 +407,12 @@ func (c *{{$svrType}}HTTPClientImpl) {{.Name}}(ctx context.Context, in *{{.Reque
 }
 {{- end}}
 {{end}}
+
+{{- define "bindPath" -}}
+{{if .PathBindCode -}}
+if http.UseDefaultPathDecoder(ctx) {
+    {{.PathBindCode}}
+} else {{end}}if err := ctx.BindVars(&in); err != nil {
+    return err
+}
+{{- end}}

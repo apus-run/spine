@@ -64,7 +64,25 @@ func (c codec) Unmarshal(data []byte, v any) error {
 	if err != nil {
 		return err
 	}
+	return c.decode(vs, v)
+}
 
+// IsDefaultCodec reports whether the built-in form codec is registered.
+func IsDefaultCodec() bool {
+	_, ok := encoding.GetCodec(Name).(codec)
+	return ok
+}
+
+// Decode uses the registered form codec, avoiding serialization for the built-in codec.
+func Decode(vs url.Values, v any) error {
+	registered := encoding.GetCodec(Name)
+	if c, ok := registered.(codec); ok {
+		return c.decode(vs, v)
+	}
+	return registered.Unmarshal([]byte(vs.Encode()), v)
+}
+
+func (c codec) decode(vs url.Values, v any) error {
 	rv := reflect.ValueOf(v)
 	for rv.Kind() == reflect.Pointer {
 		if rv.IsNil() {

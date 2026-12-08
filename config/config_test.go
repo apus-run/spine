@@ -2,7 +2,9 @@ package config
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -201,5 +203,80 @@ func TestConfig(t *testing.T) {
 	}
 	if len(testConf.Endpoints) != 2 {
 		t.Error("len(testConf.Endpoints) is not equal to 2")
+	}
+}
+
+type dynamicJSONSource struct {
+	initial string
+	updates chan []*KeyValue
+}
+
+func (s *dynamicJSONSource) Load() ([]*KeyValue, error) {
+	return []*KeyValue{{Key: "json", Value: []byte(s.initial), Format: "json"}}, nil
+}
+
+func (s *dynamicJSONSource) Watch() (Watcher, error) {
+	return &dynamicWatcher{updates: s.updates, done: make(chan struct{})}, nil
+}
+
+type dynamicWatcher struct {
+	updates chan []*KeyValue
+	done    chan struct{}
+}
+
+func (w *dynamicWatcher) Next() ([]*KeyValue, error) {
+	select {
+	case kvs := <-w.updates:
+		return kvs, nil
+	case <-w.done:
+		return nil, errors.New("stopped")
+	}
+}
+
+func (w *dynamicWatcher) Stop() error {
+	close(w.done)
+	return nil
+}
+
+func TestWatchMultipleObservers(t *testing.T) {
+	src := &dynamicJSONSource{
+		initial: `{"http":{"port":8080}}`,
+		updates: make(chan []*KeyValue, 1),
+	}
+	c := New(WithSource(src))
+	if err := c.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if err := c.Watch("", func(string, Value) {}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Watch(\"\") err = %v, want ErrNotFound", err)
+	}
+
+	var obs1, obs2 atomic.Int32
+	done := make(chan struct{}, 2)
+	if err := c.Watch("http.port", func(string, Value) {
+		obs1.Add(1)
+		done <- struct{}{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Watch("http.port", func(string, Value) {
+		obs2.Add(1)
+		done <- struct{}{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	src.updates <- []*KeyValue{{Key: "json", Value: []byte(`{"http":{"port":9090}}`), Format: "json"}}
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for watch observers")
+		}
+	}
+	if obs1.Load() != 1 || obs2.Load() != 1 {
+		t.Fatalf("observers fired = (%d, %d), want (1, 1)", obs1.Load(), obs2.Load())
 	}
 }

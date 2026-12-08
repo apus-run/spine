@@ -106,6 +106,8 @@ func TestDoD_AllVerbs(t *testing.T) {
 	r.OPTIONS("/options", record(h))
 	r.TRACE("/trace", record(h))
 
+	srv.Route("/custom").Handle("PURGE", "/x", record(h))
+
 	verbs := []string{
 		http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
 		http.MethodPatch, http.MethodDelete, http.MethodConnect,
@@ -125,7 +127,6 @@ func TestDoD_AllVerbs(t *testing.T) {
 	}
 
 	// Custom (non-standard) methods work through Handle.
-	srv.Route("/custom").Handle("PURGE", "/x", record(h))
 	req := httptest.NewRequest("PURGE", "/custom/x", nil)
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, req)

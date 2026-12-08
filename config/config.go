@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,7 +36,8 @@ type config struct {
 	opts      options
 	reader    Reader
 	cached    sync.Map
-	observers sync.Map
+	obsMu     sync.RWMutex
+	observers map[string][]Observer
 	watchers  []Watcher
 }
 
@@ -50,8 +52,18 @@ func New(opts ...Option) Config {
 		opt(&o)
 	}
 	return &config{
-		opts:   o,
-		reader: newReader(o),
+		opts:      o,
+		reader:    newReader(o),
+		observers: make(map[string][]Observer),
+	}
+}
+
+func (c *config) notify(key string, v Value) {
+	c.obsMu.RLock()
+	list := slices.Clone(c.observers[key])
+	c.obsMu.RUnlock()
+	for _, o := range list {
+		o(key, v)
 	}
 }
 
@@ -80,9 +92,7 @@ func (c *config) watch(w Watcher) {
 			v := value.(Value)
 			if n, ok := c.reader.Value(k); ok && reflect.TypeOf(n.Load()) == reflect.TypeOf(v.Load()) && !reflect.DeepEqual(n.Load(), v.Load()) {
 				v.Store(n.Load())
-				if o, ok := c.observers.Load(k); ok {
-					o.(Observer)(k, v)
-				}
+				c.notify(k, v)
 			}
 			return true
 		})
@@ -140,7 +150,12 @@ func (c *config) Watch(key string, o Observer) error {
 	if v := c.Value(key); v.Load() == nil {
 		return ErrNotFound
 	}
-	c.observers.Store(key, o)
+	c.obsMu.Lock()
+	if c.observers == nil {
+		c.observers = make(map[string][]Observer)
+	}
+	c.observers[key] = append(c.observers[key], o)
+	c.obsMu.Unlock()
 	return nil
 }
 

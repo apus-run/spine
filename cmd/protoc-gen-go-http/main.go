@@ -9,6 +9,7 @@ import (
 )
 
 var (
+	openPathFields  = flag.Bool("open_path_fields", false, "emit direct path field assignments for messages built with the Open Struct API")
 	showVersion     = flag.Bool("version", false, "print the version and exit")
 	omitempty       = flag.Bool("omitempty", true, "omit if google.api is empty")
 	omitemptyPrefix = flag.String("omitempty_prefix", "", "omit if google.api is empty")

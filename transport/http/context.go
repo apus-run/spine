@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/apus-run/spine/v3/encoding/form"
 	"github.com/apus-run/spine/v3/middleware"
 	"github.com/apus-run/spine/v3/transport"
 )
@@ -40,18 +41,27 @@ type Context interface {
 }
 
 type responseWriter struct {
-	code int
-	w    http.ResponseWriter
+	code  int
+	wrote bool
+	w     http.ResponseWriter
 }
 
 func (w *responseWriter) reset(res http.ResponseWriter) {
 	w.w = res
 	w.code = http.StatusOK
+	w.wrote = false
 }
-func (w *responseWriter) Header() http.Header        { return w.w.Header() }
-func (w *responseWriter) WriteHeader(statusCode int) { w.code = statusCode }
+func (w *responseWriter) Header() http.Header { return w.w.Header() }
+func (w *responseWriter) WriteHeader(statusCode int) {
+	if !w.wrote {
+		w.code = statusCode
+	}
+}
 func (w *responseWriter) Write(data []byte) (int, error) {
-	w.w.WriteHeader(w.code)
+	if !w.wrote {
+		w.wrote = true
+		w.w.WriteHeader(w.code)
+	}
 	return w.w.Write(data)
 }
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.w }
@@ -68,10 +78,7 @@ func (c *wrapper) Header() http.Header {
 }
 
 func (c *wrapper) Vars() url.Values {
-	if vars, ok := c.req.Context().Value(routeVarsCtxKey{}).(url.Values); ok {
-		return vars
-	}
-	return url.Values{}
+	return extractPathVars(c.req)
 }
 
 func (c *wrapper) Form() url.Values {
@@ -92,8 +99,25 @@ func (c *wrapper) Middleware(h middleware.Handler) middleware.Handler {
 	}
 	return middleware.Chain(c.router.srv.middleware.Match(c.req.URL.Path)...)(h)
 }
-func (c *wrapper) Bind(v any) error      { return c.router.srv.decBody(c.req, v) }
-func (c *wrapper) BindVars(v any) error  { return c.router.srv.decVars(c.req, v) }
+func (c *wrapper) Bind(v any) error { return c.router.srv.decBody(c.req, v) }
+
+// UseDefaultPathDecoder reports whether generated handlers can use their
+// compiled field assignments. Custom Context implementations own BindVars.
+func UseDefaultPathDecoder(ctx Context) bool {
+	w, ok := ctx.(*wrapper)
+	if !ok || w.router.srv.decVars != nil || !form.IsDefaultCodec() {
+		return false
+	}
+	vars, ok := w.req.Context().Value(routeVarsCtxKey{}).(*requestVars)
+	return ok && !vars.renamed && vars.cached.Load() == nil
+}
+
+func (c *wrapper) BindVars(v any) error {
+	if decode := c.router.srv.decVars; decode != nil {
+		return decode(c.req, v)
+	}
+	return DefaultRequestVars(c.req, v)
+}
 func (c *wrapper) BindQuery(v any) error { return c.router.srv.decQuery(c.req, v) }
 func (c *wrapper) BindForm(v any) error  { return bindForm(c.req, v) }
 func (c *wrapper) Returns(v any, err error) error {

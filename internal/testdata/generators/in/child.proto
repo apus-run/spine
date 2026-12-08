@@ -1,0 +1,5 @@
+syntax = "proto3";
+package acceptance.input;
+option go_package = "example.com/spine-generator-test/in";
+
+message Child { string key = 1; }

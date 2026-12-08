@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/compiler/protogen"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/gofeaturespb"
 )
 
 const (
@@ -266,6 +267,10 @@ func buildMethodDesc(g *protogen.GeneratedFile, m *protogen.Method, method, path
 		// is an HTTP GET.
 		registerMethod = http.MethodGet
 	}
+	var bindCode string
+	if *openPathFields && !m.Desc.IsStreamingClient() {
+		bindCode = buildPathBindCode(g, m.Input, cp.Vars)
+	}
 	return &methodDesc{
 		Name:            m.GoName,
 		OriginalName:    string(m.Desc.Name()),
@@ -278,7 +283,8 @@ func buildMethodDesc(g *protogen.GeneratedFile, m *protogen.Method, method, path
 		Method:          method,
 		RegisterMethod:  registerMethod,
 		Action:          cp.Action,
-		BindingsCode:    bindingsCode(cp.Vars),
+		Vars:            cp.Vars,
+		PathBindCode:    bindCode,
 		HasVars:         len(cp.Vars) > 0,
 		ReplyHTTPBody:   isHTTPBodyMessage(m.Output.Desc),
 		ClientStreaming: m.Desc.IsStreamingClient(),
@@ -286,38 +292,113 @@ func buildMethodDesc(g *protogen.GeneratedFile, m *protogen.Method, method, path
 	}
 }
 
-// bindingsCode renders the compiled variables as a Go slice literal of
-// transport/http.PathBinding values ("" when the route has no variables).
-func bindingsCode(vars []compiledVar) string {
+// buildPathBindCode emits direct zero-reflection ctx.Request().PathValue assignments for
+// plain proto3 string fields (with nil-safe intermediate message creation), and
+// falls back to http.BindPathVar for non-string, optional, or oneof fields.
+func buildPathBindCode(g *protogen.GeneratedFile, msg *protogen.Message, vars []compiledVar) string {
 	if len(vars) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("[]http.PathBinding{")
+	// BindVars resolves repeated business fields to the last capture before
+	// decoding. Per-capture assignments would set an optional/oneof twice.
+	seen := make(map[string]bool, len(vars))
 	for _, v := range vars {
-		b.WriteString("{Field: ")
-		fmt.Fprintf(&b, "%q", v.Field)
-		b.WriteString(", Segments: []string{")
-		for i, s := range v.Segments {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%q", s)
+		if seen[v.Field] {
+			return ""
 		}
-		b.WriteString("}, Wildcards: []string{")
-		for i, s := range v.Wildcards {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%q", s)
+		seen[v.Field] = true
+	}
+	var lines []string
+	for _, v := range vars {
+		expr := pathValueExpr(v)
+		if direct, ok := directStringBindLines(g, msg, v.Field, expr); ok {
+			lines = append(lines, direct...)
+			continue
 		}
-		b.WriteString("}}")
-		if len(vars) > 1 {
-			b.WriteString(", ")
+		lines = append(lines, fmt.Sprintf("if err := http.BindPathVar(&in, %q, %s); err != nil { return err }", v.Field, expr))
+	}
+	return strings.Join(lines, "\n\t\t")
+}
+
+func pathValueExpr(v compiledVar) string {
+	var parts []string
+	var litBuf strings.Builder
+	flushLit := func() {
+		if litBuf.Len() > 0 {
+			parts = append(parts, fmt.Sprintf("%q", litBuf.String()))
+			litBuf.Reset()
 		}
 	}
-	b.WriteString("}")
-	return b.String()
+	wi := 0
+	for i, seg := range v.Segments {
+		if seg == "*" || seg == "**" {
+			if i > 0 {
+				litBuf.WriteByte('/')
+			}
+			flushLit()
+			parts = append(parts, fmt.Sprintf("ctx.Request().PathValue(%q)", v.Wildcards[wi]))
+			wi++
+		} else {
+			if i > 0 {
+				litBuf.WriteByte('/')
+			}
+			litBuf.WriteString(seg)
+		}
+	}
+	flushLit()
+	if len(parts) == 0 {
+		return `""`
+	}
+	return strings.Join(parts, " + ")
+}
+
+func directStringBindLines(g *protogen.GeneratedFile, msg *protogen.Message, fieldPath, expr string) ([]string, bool) {
+	parts := strings.Split(fieldPath, ".")
+	cur := msg
+	chain := make([]*protogen.Field, 0, len(parts))
+	for i, name := range parts {
+		if cur == nil || cur.APILevel != gofeaturespb.GoFeatures_API_OPEN {
+			return nil, false
+		}
+		var matched *protogen.Field
+		for _, f := range cur.Fields {
+			if string(f.Desc.Name()) == name {
+				matched = f
+				break
+			}
+		}
+		if matched == nil || matched.Oneof != nil || matched.Desc.IsList() || matched.Desc.IsMap() {
+			return nil, false
+		}
+		if i < len(parts)-1 {
+			if matched.Message == nil {
+				return nil, false
+			}
+			chain = append(chain, matched)
+			cur = matched.Message
+			continue
+		}
+		if matched.Desc.Kind() != protoreflect.StringKind || matched.Desc.HasPresence() {
+			return nil, false
+		}
+		chain = append(chain, matched)
+	}
+	target := "in"
+	lines := make([]string, 0, len(chain))
+	for i, f := range chain {
+		target += "." + f.GoName
+		if i < len(chain)-1 {
+			// Infer the child type from the field. Its Go package name may
+			// be shadowed by a handler parameter or local (e.g. "in").
+			alloc := g.QualifiedGoIdent(protogen.GoImportPath("google.golang.org/protobuf/proto").Ident("ValueOrDefault"))
+			lines = append(lines, fmt.Sprintf("if %[1]s == nil { %[1]s = %[2]s(%[1]s) }", target, alloc))
+			continue
+		}
+		// form.DecodeValues creates intermediate messages but skips an
+		// empty scalar, preserving any value already bound from query/body.
+		lines = append(lines, fmt.Sprintf("if value := %s; value != \"\" { %s = value }", expr, target))
+	}
+	return lines, true
 }
 
 func isHTTPBodyField(fd protoreflect.FieldDescriptor) bool {

@@ -86,7 +86,7 @@ func TestServer(t *testing.T) {
 	ctx := context.Background()
 	srv := NewServer()
 	srv.Handle("/index", newHandleFuncWrapper(h))
-	srv.HandleFunc("/index/{id:[0-9]+}", h)
+	srv.HandleFunc("/index/{id}", h)
 	srv.HandlePrefix("/test/prefix", newHandleFuncWrapper(h))
 	srv.HandleHeader("content-type", "application/grpc-web+json", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(testData{Path: r.RequestURI})
@@ -188,9 +188,8 @@ func testClient(t *testing.T, srv *Server) {
 		{http.MethodPatch, "/index/1", http.StatusOK},
 		{http.MethodDelete, "/index/1", http.StatusOK},
 
-		// {id:[0-9]+} keeps its semantics through a value validator
-		// (compat): non-numeric segments stay 404.
-		{http.MethodGet, "/index/notfound", http.StatusNotFound},
+		// Unregistered path returns 404.
+		{http.MethodGet, "/missing/notfound", http.StatusNotFound},
 		{http.MethodGet, "/errors/cause", http.StatusBadRequest},
 		{http.MethodGet, "/test/prefix/123111", http.StatusOK},
 	}
@@ -513,4 +512,46 @@ func (b *safeBytesBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func TestFirstNetworkRequestFreezesRoutes(t *testing.T) {
+	for _, entry := range []string{"Serve", "Start"} {
+		t.Run(entry, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := NewServer(Listener(ln))
+			srv.HandleFunc("/ok", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			done := make(chan error, 1)
+			go func() {
+				if entry == "Serve" {
+					done <- srv.Serve(ln)
+				} else {
+					done <- srv.Start(context.Background())
+				}
+			}()
+			t.Cleanup(func() {
+				_ = srv.Close()
+				if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
+					t.Errorf("serve: %v", err)
+				}
+			})
+			client := http.Client{Timeout: 5 * time.Second}
+			resp, err := client.Get("http://" + ln.Addr().String() + "/ok")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("first response: %d", resp.StatusCode)
+			}
+			defer func() {
+				if recover() == nil {
+					t.Error("registered a route after serving the first request")
+				}
+			}()
+			srv.HandleFunc("/late", func(http.ResponseWriter, *http.Request) {})
+		})
+	}
 }

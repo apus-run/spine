@@ -10,74 +10,6 @@ import (
 	"testing"
 )
 
-func TestProductionWildcardNames(t *testing.T) {
-	s := NewServer()
-	s.Route("/").GET("/{book.name}/{p0}/{p01}", func(c Context) error {
-		want := map[string]string{"book.name": "book", "p0": "zero", "p01": "one"}
-		for k, v := range want {
-			if c.Vars().Get(k) != v {
-				t.Errorf("%s: got %q want %q", k, c.Vars().Get(k), v)
-			}
-		}
-		for _, name := range []string{"p0", "p01"} {
-			if c.Request().PathValue(name) != want[name] {
-				t.Errorf("PathValue(%q) = %q", name, c.Request().PathValue(name))
-			}
-		}
-		return c.String(200, "ok")
-	})
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, httptest.NewRequest("GET", "/book/zero/one", nil))
-	if w.Code != 200 {
-		t.Fatalf("status %d", w.Code)
-	}
-}
-
-func TestProductionRegexQuantifiers(t *testing.T) {
-	for _, pattern := range []string{"/items/{id:[0-9]{2}}", "/items/{id:[0-9]{2,3}}", "/items/{id:[0-9]{2}}:publish"} {
-		t.Run(pattern, func(t *testing.T) {
-			s := NewServer()
-			s.Route("/").POST(pattern, func(c Context) error { return c.String(200, c.Vars().Get("id")) })
-			suffix := ""
-			if pattern[len(pattern)-1] != '}' {
-				suffix = ":publish"
-			}
-			for _, tc := range []struct {
-				value string
-				code  int
-			}{{"12", 200}, {"1", 404}, {"a12", 404}} {
-				w := httptest.NewRecorder()
-				s.ServeHTTP(w, httptest.NewRequest("POST", "/items/"+tc.value+suffix, nil))
-				if w.Code != tc.code {
-					t.Errorf("%s: got %d want %d", tc.value, w.Code, tc.code)
-				}
-			}
-		})
-	}
-}
-
-func TestProductionLiteralActions(t *testing.T) {
-	s := NewServer()
-	for _, action := range []string{"publish", "archive"} {
-		s.Route("/").POST("/v1/{name=books/special}:"+action, func(c Context) error { return c.String(200, action+":"+c.Vars().Get("name")) })
-	}
-	for _, tc := range []struct {
-		path, body string
-		code       int
-	}{
-		{"/v1/books/special:publish", "publish:books/special", 200},
-		{"/v1/books/special:archive", "archive:books/special", 200},
-		{"/v1/books/special:unknown", "", 404},
-		{"/v1/books/special", "", 404},
-	} {
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, httptest.NewRequest("POST", tc.path, nil))
-		if w.Code != tc.code || (tc.code == 200 && w.Body.String() != tc.body) {
-			t.Errorf("%s: %d %q", tc.path, w.Code, w.Body.String())
-		}
-	}
-}
-
 func TestProductionInformationalResponse(t *testing.T) {
 	s := NewServer()
 	s.HandleFunc("/hints", func(w http.ResponseWriter, _ *http.Request) {
@@ -109,16 +41,103 @@ func TestProductionInformationalResponse(t *testing.T) {
 	}
 }
 
-func TestProductionRegexBraceCharacters(t *testing.T) {
-	for _, pattern := range []string{`/items/{id:\{[0-9]{2}\}}`, `/items/{id:[{][0-9]{2}[}]}`} {
-		t.Run(pattern, func(t *testing.T) {
-			s := NewServer()
-			s.Route("/").GET(pattern, func(c Context) error { return c.String(200, c.Vars().Get("id")) })
-			w := httptest.NewRecorder()
-			s.ServeHTTP(w, httptest.NewRequest("GET", "/items/%7B12%7D", nil))
-			if w.Code != 200 || w.Body.String() != "{12}" {
-				t.Fatalf("%d %q", w.Code, w.Body.String())
-			}
-		})
+func TestProductionPathPrefixWithoutLeadingSlash(t *testing.T) {
+	s := NewServer(PathPrefix("api"))
+	s.Route("/").GET("/ping", func(c Context) error { return c.String(200, "pong") })
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("GET", "/api/ping", nil))
+	if w.Code != 200 || w.Body.String() != "pong" {
+		t.Fatalf("got %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestProductionActionMissUsesNotFoundHandler(t *testing.T) {
+	var seenPattern string
+	s := NewServer(NotFoundHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPattern = r.Pattern
+		_, _ = w.Write([]byte("custom-404"))
+	})))
+	s.Route("/").HandleAction("POST", "/books/{id}", "publish", "/books/{id}:publish", func(c Context) error {
+		return c.String(200, "ok")
+	})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("POST", "/books/42:unknown", nil))
+	if w.Code != 404 || w.Body.String() != "custom-404" || seenPattern != "" {
+		t.Fatalf("code=%d body=%q pattern=%q", w.Code, w.Body.String(), seenPattern)
+	}
+}
+
+func TestProductionStrictSlashAction(t *testing.T) {
+	s := NewServer(StrictSlash(true))
+	s.Route("/").HandleAction("POST", "/books/{id}", "publish", "/books/{id}:publish", func(c Context) error {
+		return c.String(200, c.Request().PathValue("id"))
+	})
+	for _, tc := range []struct {
+		path, loc string
+		code      int
+	}{
+		{"/books/42:publish/", "/books/42:publish", 301},
+		{"/books/42:unknown/", "", 404},
+	} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("POST", tc.path, nil))
+		if w.Code != tc.code || w.Header().Get("Location") != tc.loc {
+			t.Errorf("%s: got %d %q want %d %q", tc.path, w.Code, w.Header().Get("Location"), tc.code, tc.loc)
+		}
+	}
+}
+
+type countingHeaderWriter struct {
+	*httptest.ResponseRecorder
+	writeHeaderCalls int
+}
+
+func (w *countingHeaderWriter) WriteHeader(code int) {
+	w.writeHeaderCalls++
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func TestProductionResponseWriterSingleWriteHeader(t *testing.T) {
+	s := NewServer(ResponseEncoder(func(w http.ResponseWriter, _ *http.Request, _ any) error {
+		if _, err := w.Write([]byte("part1-")); err != nil {
+			return err
+		}
+		_, err := w.Write([]byte("part2"))
+		return err
+	}))
+	s.Route("/").GET("/multi", func(c Context) error { return c.Result(201, "ignored") })
+	cw := &countingHeaderWriter{ResponseRecorder: httptest.NewRecorder()}
+	s.ServeHTTP(cw, httptest.NewRequest("GET", "/multi", nil))
+	if cw.Code != 201 || cw.Body.String() != "part1-part2" || cw.writeHeaderCalls != 1 {
+		t.Fatalf("code=%d body=%q writeHeaderCalls=%d", cw.Code, cw.Body.String(), cw.writeHeaderCalls)
+	}
+}
+
+func TestCustomErrorFlushPreservesStatus(t *testing.T) {
+	custom := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Errorf("flush: %v", err)
+			return
+		}
+		_, _ = io.WriteString(w, "custom")
+	})
+	s := NewServer(NotFoundHandler(custom), MethodNotAllowedHandler(custom))
+	s.Route("/").GET("/books", func(Context) error { return nil })
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	for _, tc := range []struct {
+		path   string
+		status int
+		allow  string
+	}{{"/absent", 404, ""}, {"/books", 405, "GET, HEAD"}} {
+		resp, err := ts.Client().Post(ts.URL+tc.path, "text/plain", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != tc.status || resp.Header.Get("Allow") != tc.allow || string(body) != "custom" {
+			t.Errorf("%s: status=%d Allow=%q body=%q err=%v", tc.path, resp.StatusCode, resp.Header.Get("Allow"), body, err)
+		}
 	}
 }

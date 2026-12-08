@@ -178,27 +178,29 @@ func TestSSEClientStreamClosesBodyOnEOF(t *testing.T) {
 
 func TestWebSocketStreamBindsPathQueryAndExchangesMessages(t *testing.T) {
 	srv := NewServer()
-	srv.Route("/").GET("/ws/{name}", func(ctx Context) error {
-		stream, err := NewWebSocketServerStream(ctx)
-		if err != nil {
-			return err
-		}
+	srv.Route("/").HandleBindings("GET", "/ws/books/{p0}", RouteBinding{
+		Template: "/ws/{name=books/*}", Bindings: []PathBinding{{Field: "name", Segments: []string{"books", "*"}, Wildcards: []string{"p0"}}},
+		Handler: func(ctx Context) error {
+			stream, err := NewWebSocketServerStream(ctx)
+			if err != nil {
+				return err
+			}
 
-		in := new(binding.HelloRequest)
-		if err := stream.Recv(in); err != nil {
-			return stream.Close(err)
-		}
-		if in.GetName() != "spine" {
-			return stream.Close(fmt.Errorf("expected path name spine, got %s", in.GetName()))
-		}
-		if in.GetSub().GetName() != "go" {
-			return stream.Close(fmt.Errorf("expected query sub go, got %s", in.GetSub().GetName()))
-		}
-		if err := stream.Send(&binding.HelloRequest{Name: in.GetName(), Sub: in.GetSub()}); err != nil {
-			return stream.Close(err)
-		}
-		return stream.Close(nil)
-	})
+			in := new(binding.HelloRequest)
+			if err := stream.Recv(in); err != nil {
+				return stream.Close(err)
+			}
+			if in.GetName() != "books/spine" {
+				return stream.Close(fmt.Errorf("expected path name books/spine, got %s", in.GetName()))
+			}
+			if in.GetSub().GetName() != "go" {
+				return stream.Close(fmt.Errorf("expected query sub go, got %s", in.GetSub().GetName()))
+			}
+			if err := stream.Send(&binding.HelloRequest{Name: in.GetName(), Sub: in.GetSub()}); err != nil {
+				return stream.Close(err)
+			}
+			return stream.Close(nil)
+		}})
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
@@ -207,7 +209,7 @@ func TestWebSocketStreamBindsPathQueryAndExchangesMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stream, err := client.WebSocket(context.Background(), "/ws/spine?sub.naming=go", Accept("application/protojson"))
+	stream, err := client.WebSocket(context.Background(), "/ws/books/spine?sub.naming=go", Accept("application/protojson"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,8 +221,8 @@ func TestWebSocketStreamBindsPathQueryAndExchangesMessages(t *testing.T) {
 	if err := stream.Recv(&out); err != nil {
 		t.Fatal(err)
 	}
-	if out.GetName() != "spine" {
-		t.Fatalf("expected %v, got %v", "spine", out.GetName())
+	if out.GetName() != "books/spine" {
+		t.Fatalf("expected %v, got %v", "books/spine", out.GetName())
 	}
 	if out.GetSub().GetName() != "go" {
 		t.Fatalf("expected %v, got %v", "go", out.GetSub().GetName())

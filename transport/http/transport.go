@@ -30,7 +30,6 @@ type ResponseTransporter interface {
 type Transport struct {
 	endpoint     string
 	operation    string
-	reqHeader    headerCarrier
 	replyHeader  headerCarrier
 	request      *http.Request
 	response     http.ResponseWriter
@@ -59,7 +58,10 @@ func (tr *Transport) Request() *http.Request {
 
 // RequestHeader returns the request header.
 func (tr *Transport) RequestHeader() transport.Header {
-	return tr.reqHeader
+	if tr.request == nil {
+		return headerCarrier(nil)
+	}
+	return headerCarrier(tr.request.Header)
 }
 
 // Response returns the HTTP response.

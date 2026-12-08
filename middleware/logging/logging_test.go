@@ -209,3 +209,27 @@ func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler {
 func (h *captureHandler) WithGroup(string) slog.Handler {
 	return h
 }
+
+type panicOnRedact struct{}
+
+func (panicOnRedact) Redact() string {
+	panic("Redact should not be called when log level is disabled")
+}
+
+type disabledHandler struct{}
+
+func (disabledHandler) Enabled(context.Context, slog.Level) bool  { return false }
+func (disabledHandler) Handle(context.Context, slog.Record) error { return nil }
+func (h disabledHandler) WithAttrs([]slog.Attr) slog.Handler      { return h }
+func (h disabledHandler) WithGroup(string) slog.Handler           { return h }
+
+func TestDisabledLevelSkipsExtractArgs(t *testing.T) {
+	logger := slog.New(disabledHandler{})
+	for _, mw := range []middleware.Middleware{Server(logger), Client(logger)} {
+		h := mw(func(context.Context, any) (any, error) { return "ok", nil })
+		reply, err := h(context.Background(), panicOnRedact{})
+		if err != nil || reply != "ok" {
+			t.Fatalf("got (%v, %v), want (ok, nil)", reply, err)
+		}
+	}
+}

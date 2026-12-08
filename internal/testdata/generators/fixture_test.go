@@ -15,6 +15,7 @@ import (
 	"time"
 
 	codesfixture "example.com/spine-generator-test/codes"
+	"example.com/spine-generator-test/opaque"
 
 	kerrors "github.com/apus-run/spine/v3/errors"
 	"github.com/apus-run/spine/v3/middleware"
@@ -202,6 +203,67 @@ func TestGeneratedErrors(t *testing.T) {
 	}
 	if ErrorUnknown("default").Code != 500 {
 		t.Fatal("default code")
+	}
+}
+
+type catalog struct{}
+
+func (catalog) Get(_ context.Context, req *opaque.Lookup) (*opaque.Resource, error) {
+	return req.GetResource(), nil
+}
+
+func TestGeneratedOpaquePathBinding(t *testing.T) {
+	srv := spinehttp.NewServer()
+	opaque.RegisterCatalogHTTPServer(srv, catalog{})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	ctx := context.Background()
+	cc, err := spinehttp.NewClient(ctx, spinehttp.WithEndpoint(ts.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	resource := new(opaque.Resource)
+	resource.SetName("books/42")
+	req := new(opaque.Lookup)
+	req.SetResource(resource)
+	got, err := opaque.NewCatalogHTTPClient(cc).Get(ctx, req)
+	if err != nil || got.GetName() != "books/42" {
+		t.Fatalf("opaque resource: %v, %v", got, err)
+	}
+}
+
+func TestGeneratedPathDecoder(t *testing.T) {
+	const resourceTemplate = "/v1/{name=files/**}"
+	var seen string
+	srv := spinehttp.NewServer(spinehttp.RequestVarsDecoder(func(r *http.Request, in any) error {
+		tr, _ := transport.FromServerContext(r.Context())
+		seen = tr.(spinehttp.Transporter).PathTemplate()
+		if err := spinehttp.DefaultRequestVars(r, in); err != nil {
+			return err
+		}
+		if req, ok := in.(*NameRequest); ok && req.Name != "files/a/b" {
+			t.Errorf("decoded name %q", req.Name)
+		}
+		return kerrors.BadRequest("REJECTED", "path rejected")
+	}))
+	RegisterFixtureHTTPServer(srv, service{})
+	found := false
+	if err := srv.WalkRoute(func(r spinehttp.RouteInfo) error {
+		if r.Path == resourceTemplate && r.Method == "GET" {
+			found = true
+		}
+		return nil
+	}); err != nil || !found {
+		t.Fatalf("walk: found=%v err=%v", found, err)
+	}
+	for path, tpl := range map[string]string{"/v1/files/a/b": resourceTemplate, "/v1/watch/id": "/v1/watch/{id}"} {
+		seen = ""
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 400 || seen != tpl {
+			t.Fatalf("%s: status %d, template %q", path, w.Code, seen)
+		}
 	}
 }
 
@@ -771,5 +833,109 @@ func TestGeneratedReservedGoFields(t *testing.T) {
 	out, err := c.Reserved(ctx, &ReservedRequest{Reset_: &Book{Name: "reserved"}})
 	if err != nil || out == nil || out.String_ == nil || out.String_.Name != "reserved" {
 		t.Fatalf("reserved fields: %v %v", out, err)
+	}
+}
+
+type scopedService struct{ service }
+
+func (scopedService) Any(ctx context.Context, in *GetRequest) (*Reply, error) {
+	req, ok := spinehttp.RequestFromServerContext(ctx)
+	if !ok {
+		return nil, errors.New("missing HTTP request")
+	}
+	return &Reply{Message: req.PathValue("id") + "/" + in.GetId()}, nil
+}
+
+func TestGeneratedScopedAndMutablePathBindings(t *testing.T) {
+	s := spinehttp.NewServer(spinehttp.PathPrefix("/owners/{id}"))
+	RegisterFixtureHTTPServer(s, scopedService{})
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("GET", "/owners/A/v1/any/B", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"A/B"`) {
+		t.Fatalf("prefix and RPC values: %d %s", w.Code, w.Body.String())
+	}
+
+	s = spinehttp.NewServer()
+	generated := _Fixture_Any0_HTTP_Handler(service{})
+	s.Route("/").HandleBindings("GET", "/normalized/{id}", spinehttp.RouteBinding{
+		Template: "/normalized/{id}", Bindings: []spinehttp.PathBinding{{Field: "id", Segments: []string{"*"}, Wildcards: []string{"id"}}},
+		Handler: func(c spinehttp.Context) error {
+			c.Vars().Set("id", "normalized")
+			return generated(c)
+		},
+	})
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("GET", "/normalized/original", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"normalized"`) {
+		t.Fatalf("mutated RPC value: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestGeneratedStreamIgnoresMountVariables(t *testing.T) {
+	s := spinehttp.NewServer(spinehttp.PathPrefix("/owners/{id}"))
+	RegisterFixtureHTTPServer(s, service{})
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := spinehttp.NewClient(ctx, spinehttp.WithEndpoint(ts.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	stream, err := client.WebSocket(ctx, "/owners/A/v1/collect", spinehttp.ContentType("application/protojson"), spinehttp.Accept("application/protojson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"one", "two"} {
+		if err := stream.Send(&GetRequest{Id: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reply Reply
+	if err := stream.CloseAndRecv(&reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply.GetMessage() != "one,two" {
+		t.Fatalf("received frame IDs %q, want one,two", reply.GetMessage())
+	}
+}
+
+type pathFieldService struct {
+	t     *testing.T
+	bound string
+}
+
+func (s *pathFieldService) RepeatedNote(_ context.Context, in *GetRequest) (*GetRequest, error) {
+	s.bound = in.GetNote()
+	return in, nil
+}
+
+func (s *pathFieldService) Nested(_ context.Context, in *ImportedPath) (*ImportedPath, error) {
+	if in.GetChild() == nil {
+		s.t.Error("missing intermediate child message")
+	}
+	s.bound = in.GetChild().GetKey()
+	return in, nil
+}
+func (s *pathFieldService) Tail(_ context.Context, in *GetRequest) (*GetRequest, error) {
+	s.bound = in.GetId()
+	return in, nil
+}
+func TestGeneratedStringPathFields(t *testing.T) {
+	srv := spinehttp.NewServer()
+	service := &pathFieldService{t: t}
+	RegisterPathFieldsHTTPServer(srv, service)
+	for _, tc := range []struct{ path, want string }{
+		{"/from/a/to/b", "b"},
+		{"/tail/?id=query", "query"}, {"/tail/path?id=query", "path"},
+		{"/nested/name", "name"}, {"/nested/?child.key=from-query", "from-query"}, {"/nested/", ""},
+	} {
+		service.bound = "not called"
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
+		if w.Code != 200 || service.bound != tc.want {
+			t.Errorf("%s: status=%d bound=%q, want %q", tc.path, w.Code, service.bound, tc.want)
+		}
 	}
 }

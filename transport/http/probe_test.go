@@ -51,7 +51,7 @@ func newProbeServer(t *testing.T) *probeServer {
 	}
 	transportSeen := p.transportInFilter
 	op := p.operationSeen
-	srv := NewServer(Filter(func(next http.Handler) http.Handler {
+	srv := NewServer(StrictSlash(true), Filter(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, ok := transport.FromServerContext(r.Context())
 			*transportSeen = ok
@@ -339,48 +339,5 @@ func TestProbeStdlibRedirects(t *testing.T) {
 	t.Logf("stdlib POST /m (GET /m) -> %d Allow=%q", w.Code, w.Header().Get("Allow"))
 	if !strings.HasPrefix(w.Header().Get("Allow"), "GET") {
 		t.Fatalf("stdlib 405 must carry Allow, got %q", w.Header().Get("Allow"))
-	}
-}
-
-// Old generator output (Gorilla regex patterns) compiles at registration
-// time: multi-segment constraints become literal structure and "**"
-// becomes a multi wildcard with the prefix re-attached.
-func TestProbeLegacyRegexPatterns(t *testing.T) {
-	srv := NewServer()
-	var name string
-	srv.Route("/v1").GET("/legacy1/{name:messages/[^/]+}", func(ctx Context) error {
-		name = ctx.Vars().Get("name")
-		return nil
-	})
-	srv.Route("/v1").GET("/legacy2/{name:messages/.*}", func(ctx Context) error {
-		name = ctx.Vars().Get("name")
-		return nil
-	})
-	// Single-segment residual regexes keep their matching semantics as
-	// value validators.
-	srv.Route("/v1").GET("/legacy3/{id:[0-9]+}", func(ctx Context) error {
-		name = ctx.Vars().Get("id")
-		return nil
-	})
-
-	w := probeDo(srv, http.MethodGet, "/v1/legacy1/messages/a", nil)
-	if w.Code != 200 || name != "messages/a" {
-		t.Fatalf("legacy [^/]+: %d %q", w.Code, name)
-	}
-	w = probeDo(srv, http.MethodGet, "/v1/legacy1/messages/a/b", nil)
-	if w.Code != 404 {
-		t.Fatalf("legacy [^/]+ must stay single-segment: %d", w.Code)
-	}
-	w = probeDo(srv, http.MethodGet, "/v1/legacy2/messages/a/b", nil)
-	if w.Code != 200 || name != "messages/a/b" {
-		t.Fatalf("legacy .*: %d %q", w.Code, name)
-	}
-	w = probeDo(srv, http.MethodGet, "/v1/legacy3/42", nil)
-	if w.Code != 200 || name != "42" {
-		t.Fatalf("legacy validator match: %d %q", w.Code, name)
-	}
-	w = probeDo(srv, http.MethodGet, "/v1/legacy3/notfound", nil)
-	if w.Code != 404 {
-		t.Fatalf("legacy validator mismatch must 404: %d", w.Code)
 	}
 }

@@ -41,21 +41,13 @@ func (r *Router) Group(prefix string, filters ...FilterFunc) *Router {
 	return newRouter(joinPath(r.prefix, prefix), r.srv, newFilters...)
 }
 
-// Handle registers a new route with a matcher for the URL path and method.
-// A method of "*" registers without a method constraint (matches every
-// method), preserving the previous Router.Handle("*", ...) behavior; an
-// empty method is rejected at registration time.
+// Handle registers a new route with a native ServeMux or legacy template and
+// HTTP method. A method of "*" matches every method; an empty method panics.
 func (r *Router) Handle(method, relativePath string, h HandlerFunc, filters ...FilterFunc) {
 	if method == "" {
 		panic(fmt.Sprintf("invalid method %q for route %q: use \"*\" to match all methods", method, relativePath))
 	}
-	next := http.Handler(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
-		ctx := &wrapper{router: r}
-		ctx.Reset(res, req)
-		if err := h(ctx); err != nil {
-			r.srv.ene(res, req, err)
-		}
-	}))
+	next := r.handlerOf(h)
 	next = FilterChain(filters...)(next)
 	next = FilterChain(r.filters...)(next)
 	if method == "*" {
@@ -64,51 +56,37 @@ func (r *Router) Handle(method, relativePath string, h HandlerFunc, filters ...F
 	r.srv.register(method, r.srv.fullPath(joinPath(r.prefix, relativePath)), next)
 }
 
-// RouteBinding is one logical route binding under a compiled ServeMux
-// pattern, produced by protoc-gen-go-http at generation time (PRD §12.9).
-// Template is the original google.api.http path template and becomes the
-// Transport path template and initial Operation when the binding is
-// selected. Action is the custom-verb suffix (":publish" templates compile
-// to a wildcard that captures "resource:action"); a binding with an empty
-// Action serves requests without a suffix.
-type RouteBinding struct {
-	Template string
-	Action   string
-	Bindings []PathBinding
-	Handler  HandlerFunc
+// HandleAction registers a custom-verb handler (e.g. ":publish") under a
+// compiled ServeMux pattern. Multiple actions — even across different services —
+// sharing the same method and pattern dispatch in O(1) by suffix, with the
+// action stripped from the last wildcard via Request.SetPathValue before
+// filters and h execute.
+func (r *Router) HandleAction(method, pattern, action, template string, h HandlerFunc, filters ...FilterFunc) {
+	r.HandlePrepared(method, pattern, action, template, nil, h, filters...)
 }
 
-// HandleBindings registers one or more logical bindings that share a
-// pre-compiled ServeMux pattern (generator output, PRD §12.9). When the
-// pattern matches, the dispatcher selects the binding whose action suffix
-// equals the request's, fills the Transport metadata with its template and
-// exposes its variable values — all before the group filters and handler
-// run (PRD §9.4, §12.6). A request whose suffix matches no binding gets a
-// 404, mirroring the previous per-route regex behavior. The last wildcard
-// carries the action suffix for custom-verb routes. A method of "*" matches
-// every HTTP method, consistently with Router.Handle.
-func (r *Router) HandleBindings(method, pattern string, bindings ...RouteBinding) {
+// HandlePrepared registers a compiled pattern. After wildcard remapping and
+// action selection, prepare may enrich the request or reject it with a 404.
+// Route and group filters see only the prepared, accepted request.
+func (r *Router) HandlePrepared(method, pattern, action, template string, prepare func(*http.Request) (*http.Request, bool), h HandlerFunc, filters ...FilterFunc) {
 	if method == "" {
 		panic(fmt.Sprintf("invalid method %q for route %q: use \"*\" to match all methods", method, pattern))
 	}
+	next := r.handlerOf(h)
+	next = FilterChain(filters...)(next)
+	next = FilterChain(r.filters...)(next)
 	if method == "*" {
 		method = ""
 	}
-	full := r.srv.fullPath(joinPath(r.prefix, pattern))
-	for _, rb := range bindings {
-		h := r.handlerOf(rb.Handler)
-		h = FilterChain(r.filters...)(h)
-		r.srv.addBinding(method, full, &routeBinding{
-			template: r.srv.fullPath(joinPath(r.prefix, rb.Template)),
-			action:   rb.Action,
-			bindings: rb.Bindings,
-			handler:  h,
-		})
+	fullPattern := r.srv.fullPath(joinPath(r.prefix, pattern))
+	fullTemplate := fullPattern
+	if template != "" {
+		fullTemplate = r.srv.fullPath(joinPath(r.prefix, template))
 	}
+	r.srv.registerAction(method, fullPattern, action, routeEntry{template: fullTemplate, handler: next, prepare: prepare})
 }
 
-// handlerOf wraps a spine handler with the request context and the error
-// encoder, the same wrapping Router.Handle applies.
+// handlerOf wraps a spine handler with the request context and error encoder.
 func (r *Router) handlerOf(h HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
 		ctx := &wrapper{router: r}

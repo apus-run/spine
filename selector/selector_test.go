@@ -289,3 +289,69 @@ func TestGlobalSelector(t *testing.T) {
 		t.Errorf("expect %v, got %v", nil, gBuilder)
 	}
 }
+
+func TestApplyReusesUnchangedWeightedNodes(t *testing.T) {
+	var builds atomic.Int32
+	builder := DefaultBuilder{
+		Node:     &countingNodeBuilder{count: &builds},
+		Balancer: &mockBalancerBuilder{},
+	}
+	sel := builder.Build().(*Default)
+
+	n1 := NewNode("http", "127.0.0.1:8080", &registry.ServiceInstance{
+		ID: "1", Name: "svc", Version: "v1", Metadata: map[string]string{"weight": "10"},
+	})
+	n2 := NewNode("http", "127.0.0.1:8081", &registry.ServiceInstance{
+		ID: "2", Name: "svc", Version: "v1", Metadata: map[string]string{"weight": "10"},
+	})
+	sel.Apply([]Node{n1, n2})
+	if builds.Load() != 2 {
+		t.Fatalf("initial builds = %d, want 2", builds.Load())
+	}
+	firstPtr := (*sel.nodes.Load())[0]
+
+	// Add n3 while keeping n1 unchanged: n1 should be reused without rebuilding.
+	n1Copy := NewNode("http", "127.0.0.1:8080", &registry.ServiceInstance{
+		ID: "1", Name: "svc", Version: "v1", Metadata: map[string]string{"weight": "10"},
+	})
+	n3 := NewNode("http", "127.0.0.1:8082", &registry.ServiceInstance{
+		ID: "3", Name: "svc", Version: "v1", Metadata: map[string]string{"weight": "10"},
+	})
+	sel.Apply([]Node{n1Copy, n3})
+	if builds.Load() != 3 {
+		t.Fatalf("builds after incremental Apply = %d, want 3", builds.Load())
+	}
+	if (*sel.nodes.Load())[0] != firstPtr {
+		t.Fatal("unchanged WeightedNode was rebuilt instead of reused")
+	}
+}
+
+type countingNodeBuilder struct {
+	count *atomic.Int32
+}
+
+func (b *countingNodeBuilder) Build(n Node) WeightedNode {
+	b.count.Add(1)
+	return &mockWeightedNode{Node: n}
+}
+
+func TestApplyReplacesCustomNodeAtSameAddress(t *testing.T) {
+	type connectionNode struct {
+		Node
+		generation int
+	}
+	endpoint := NewNode("grpc", "127.0.0.1:8080", nil)
+	sel := (&DefaultBuilder{Node: &mockWeightedNodeBuilder{}, Balancer: &mockBalancerBuilder{}}).Build()
+	for generation := 1; generation <= 2; generation++ {
+		current := &connectionNode{endpoint, generation}
+		sel.Apply([]Node{current})
+		got, done, err := sel.Select(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		done(context.Background(), DoneInfo{})
+		if got != current {
+			t.Fatalf("generation %d: selected stale node %+v", generation, got)
+		}
+	}
+}

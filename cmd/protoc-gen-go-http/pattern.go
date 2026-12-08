@@ -1,19 +1,5 @@
 package main
 
-// compilePattern compiles a google.api.http path template into a ServeMux
-// pattern plus field bindings, at generation time (PRD §12.9). The compiled
-// pattern uses synthetic wildcard names ("p0", "p1", ...); the bindings map
-// business field paths back to those wildcards, including the literal
-// segments of composite resource names.
-//
-//	/v1/users/{id}                    -> /v1/users/{p0}            id <- p0
-//	/v1/books/{book.name}             -> /v1/books/{p0}            book.name <- p0
-//	/v1/{name=projects/*/books/*}     -> /v1/projects/{p0}/books/{p1}
-//	                                                                  name = projects/p0/books/p1
-//	/v1/{name=messages/**}            -> /v1/messages/{p0...}      name = messages/+p0
-//	/v1/{name=books/*}:publish        -> /v1/books/{p0}                  action "publish",
-//	                                                                  p0 captures "42:publish"
-
 import (
 	"fmt"
 	"os"
@@ -21,7 +7,7 @@ import (
 )
 
 type compiledVar struct {
-	Field     string   // business field path ("name", "book.name")
+	Field     string   // business field path ("id", "name", "book.name")
 	Segments  []string // value segments: literals, "*" and "**"
 	Wildcards []string // ServeMux wildcard names for the "*" / "**" segments
 }
@@ -38,22 +24,46 @@ func compilePattern(tpl string) (*compiledPattern, error) {
 		fmt.Fprintf(os.Stderr, "\u001B[33mWARN\u001B[m: Path %s should not end with \"/\" \n", tpl)
 	}
 	cp := &compiledPattern{Template: tpl}
-	wc := 0
-	nextWildcard := func() string {
-		name := fmt.Sprintf("p%d", wc)
-		wc++
-		return name
-	}
 
-	// A trailing ":verb" after the last '}' is a custom action. Templates
-	// without variables keep any suffix literal (nothing can carry an
-	// action), matching the previous pass-through behavior.
 	rest := tpl
 	if i := strings.LastIndex(rest, "}"); i >= 0 {
 		tail := rest[i+1:]
 		if strings.HasPrefix(tail, ":") && isVerb(tail[1:]) {
 			cp.Action = tail[1:]
 			rest = rest[:i+1]
+		}
+	}
+
+	// Reserve native single-segment Go-identifier variable names first so synthetic
+	// pN names never collide with them.
+	reserved := make(map[string]bool)
+	for offset := 0; offset < len(rest); {
+		start := strings.IndexByte(rest[offset:], '{')
+		if start < 0 {
+			break
+		}
+		start += offset
+		end := strings.IndexByte(rest[start:], '}')
+		if end < 0 {
+			break
+		}
+		body := rest[start+1 : start+end]
+		if !strings.ContainsRune(body, '=') && isGoIdent(body) {
+			reserved[body] = true
+		}
+		offset = start + end + 1
+	}
+
+	used := make(map[string]bool)
+	wc := 0
+	nextSynthetic := func() string {
+		for {
+			name := fmt.Sprintf("p%d", wc)
+			wc++
+			if !reserved[name] && !used[name] {
+				used[name] = true
+				return name
+			}
 		}
 	}
 
@@ -72,6 +82,7 @@ func compilePattern(tpl string) (*compiledPattern, error) {
 		if end < 0 {
 			return nil, fmt.Errorf("invalid path template %q: unclosed '{'", tpl)
 		}
+		atEnd := i+end+1 == len(rest)
 		body := rest[i+1 : i+end]
 		field, constraint := body, ""
 		if j := strings.IndexByte(body, '='); j >= 0 {
@@ -82,7 +93,13 @@ func compilePattern(tpl string) (*compiledPattern, error) {
 		}
 		v := compiledVar{Field: field}
 		if constraint == "" {
-			name := nextWildcard()
+			name := ""
+			if isGoIdent(field) && !used[field] {
+				name = field
+				used[name] = true
+			} else {
+				name = nextSynthetic()
+			}
 			path.WriteString("{" + name + "}")
 			v.Segments = []string{"*"}
 			v.Wildcards = []string{name}
@@ -94,15 +111,15 @@ func compilePattern(tpl string) (*compiledPattern, error) {
 				}
 				switch seg {
 				case "*":
-					name := nextWildcard()
+					name := nextSynthetic()
 					path.WriteString("{" + name + "}")
 					v.Segments = append(v.Segments, "*")
 					v.Wildcards = append(v.Wildcards, name)
 				case "**":
-					if si != len(segs)-1 {
+					if si != len(segs)-1 || !atEnd {
 						return nil, fmt.Errorf("invalid path template %q: '**' must be the last segment", tpl)
 					}
-					name := nextWildcard()
+					name := nextSynthetic()
 					path.WriteString("{" + name + "...}")
 					v.Segments = append(v.Segments, "**")
 					v.Wildcards = append(v.Wildcards, name)
@@ -122,7 +139,7 @@ func compilePattern(tpl string) (*compiledPattern, error) {
 		i += end + 1
 	}
 	cp.Path = path.String()
-	if cp.Action != "" && !strings.HasSuffix(cp.Path, "}") {
+	if cp.Action != "" && (!strings.HasSuffix(cp.Path, "}") || strings.HasSuffix(cp.Path, "{$}")) {
 		cp.Path += ":" + cp.Action
 		cp.Action = ""
 	}
@@ -130,6 +147,22 @@ func compilePattern(tpl string) (*compiledPattern, error) {
 		cp.Path += "{$}"
 	}
 	return cp, nil
+}
+
+func isGoIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '_', 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z':
+		case i > 0 && '0' <= c && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func isVerb(s string) bool {

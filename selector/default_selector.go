@@ -2,6 +2,7 @@ package selector
 
 import (
 	"context"
+	"maps"
 	"sync/atomic"
 )
 
@@ -15,7 +16,7 @@ type Default struct {
 	NodeBuilder WeightedNodeBuilder
 	Balancer    Balancer
 
-	nodes atomic.Value
+	nodes atomic.Pointer[[]WeightedNode]
 }
 
 // Select is select one node.
@@ -24,10 +25,11 @@ func (d *Default) Select(ctx context.Context, opts ...SelectOption) (selected No
 		options    SelectOptions
 		candidates []WeightedNode
 	)
-	nodes, ok := d.nodes.Load().([]WeightedNode)
-	if !ok {
+	ptr := d.nodes.Load()
+	if ptr == nil || len(*ptr) == 0 {
 		return nil, nil, ErrNoAvailable
 	}
+	nodes := *ptr
 	for _, o := range opts {
 		o(&options)
 	}
@@ -61,14 +63,43 @@ func (d *Default) Select(ctx context.Context, opts ...SelectOption) (selected No
 	return wn.Raw(), done, nil
 }
 
-// Apply update nodes info.
+// Apply updates the active node set while preserving existing WeightedNode
+// instances (and their EWMA/P2C statistics) for unchanged nodes.
 func (d *Default) Apply(nodes []Node) {
+	var oldByAddr map[string]WeightedNode
+	if prev := d.nodes.Load(); prev != nil && len(*prev) > 0 {
+		oldByAddr = make(map[string]WeightedNode, len(*prev))
+		for _, wn := range *prev {
+			oldByAddr[wn.Address()] = wn
+		}
+	}
 	weightedNodes := make([]WeightedNode, 0, len(nodes))
 	for _, n := range nodes {
+		if existing, ok := oldByAddr[n.Address()]; ok && sameNode(existing.Raw(), n) {
+			weightedNodes = append(weightedNodes, existing)
+			continue
+		}
 		weightedNodes = append(weightedNodes, d.NodeBuilder.Build(n))
 	}
-	// TODO: Do not delete unchanged nodes
-	d.nodes.Store(weightedNodes)
+	d.nodes.Store(&weightedNodes)
+}
+
+func sameNode(a, b Node) bool {
+	// Only DefaultNode is fully described by the fields below. Other Node
+	// implementations may carry a new connection or other instance state.
+	_, aDefault := a.(*DefaultNode)
+	_, bDefault := b.(*DefaultNode)
+	if !aDefault || !bDefault {
+		return false
+	}
+	if a.Scheme() != b.Scheme() || a.ServiceName() != b.ServiceName() || a.Version() != b.Version() {
+		return false
+	}
+	wa, wb := a.InitialWeight(), b.InitialWeight()
+	if (wa == nil) != (wb == nil) || (wa != nil && *wa != *wb) {
+		return false
+	}
+	return maps.Equal(a.Metadata(), b.Metadata())
 }
 
 // DefaultBuilder is de

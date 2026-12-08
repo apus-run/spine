@@ -1,0 +1,12 @@
+syntax = "proto3";
+package acceptance.opaque;
+option go_package = "example.com/spine-generator-test/opaque";
+import "google/api/annotations.proto";
+
+message Resource { string name = 1; }
+message Lookup { Resource resource = 1; }
+service Catalog {
+  rpc Get(Lookup) returns (Resource) {
+    option (google.api.http) = {get: "/opaque/{resource.name=books/*}"};
+  }
+}

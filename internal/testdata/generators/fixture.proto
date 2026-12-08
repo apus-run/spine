@@ -4,6 +4,7 @@ option go_package = "example.com/spine-generator-test;fixture";
 import "google/api/annotations.proto";
 import "google/api/httpbody.proto";
 import "errors/errors.proto";
+import "in/child.proto";
 
 enum ErrorReason {
   option (errors.default_code) = 500;
@@ -102,4 +103,17 @@ service Mirror {
  rpc Publish(AlternateUpdate) returns (Reply) {
   option (google.api.http) = {post:"/v1/{resource.name=projects/*/books/*}:mirror" body:"resource" response_body:"book"};
  }
+}
+
+message ImportedPath { acceptance.input.Child child = 1; }
+service PathFields {
+  rpc RepeatedNote(GetRequest) returns (GetRequest) {
+    option (google.api.http) = {get:"/from/{note}/to/{note}"};
+  }
+  rpc Nested(ImportedPath) returns (ImportedPath) {
+    option (google.api.http) = {get:"/nested/{child.key=**}"};
+  }
+  rpc Tail(GetRequest) returns (GetRequest) {
+    option (google.api.http) = {get:"/tail/{id=**}"};
+  }
 }

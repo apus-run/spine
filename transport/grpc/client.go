@@ -15,19 +15,12 @@ import (
 	"github.com/apus-run/spine/v3/middleware"
 	"github.com/apus-run/spine/v3/registry"
 	"github.com/apus-run/spine/v3/selector"
-	"github.com/apus-run/spine/v3/selector/wrr"
 	"github.com/apus-run/spine/v3/transport"
 	"github.com/apus-run/spine/v3/transport/grpc/resolver/discovery"
 
 	// init resolver
 	_ "github.com/apus-run/spine/v3/transport/grpc/resolver/direct"
 )
-
-func init() {
-	if selector.GlobalSelector() == nil {
-		selector.SetGlobalSelector(wrr.NewBuilder())
-	}
-}
 
 // ClientOption is gRPC client option.
 type ClientOption func(o *clientOptions)
@@ -295,14 +288,9 @@ func streamClientInterceptor(ms []middleware.Middleware, filters []selector.Node
 			return nil, err
 		}
 
-		h := func(_ context.Context, _ any) (any, error) {
-			return streamer, nil
-		}
-
 		m := matcher.New()
 		if len(ms) > 0 {
 			m.Use(ms...)
-			middleware.Chain(ms...)(h)
 		}
 
 		wrappedStream := &wrappedClientStream{

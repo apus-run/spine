@@ -35,38 +35,26 @@ type Redirector interface {
 	Redirect() (string, int)
 }
 
-// Request type net/http.
 type Request = http.Request
-
-// ResponseWriter type net/http.
 type ResponseWriter = http.ResponseWriter
-
-// Flusher type net/http
 type Flusher = http.Flusher
-
-// DecodeRequestFunc is decode request func.
 type DecodeRequestFunc func(*http.Request, any) error
-
-// EncodeResponseFunc is encode response func.
 type EncodeResponseFunc func(http.ResponseWriter, *http.Request, any) error
-
-// EncodeErrorFunc is encode error func.
 type EncodeErrorFunc func(http.ResponseWriter, *http.Request, error)
 
-// DefaultRequestVars decodes the request vars to object. Variable names are
-// the business field names recorded at route registration; values are read
-// through Request.PathValue (decoded exactly once, D8).
+// DefaultRequestVars decodes the request path wildcards into v lazily from Request.PathValue.
 func DefaultRequestVars(r *http.Request, v any) error {
-	vars, _ := r.Context().Value(routeVarsCtxKey{}).(url.Values)
-	if vars == nil {
-		vars = url.Values{}
-	}
-	return bindQuery(vars, v)
+	return bindQuery(extractPathVars(r), v)
 }
 
-// DefaultRequestQuery decodes the request vars to object.
+// DefaultRequestQuery decodes query parameters with the registered form codec.
 func DefaultRequestQuery(r *http.Request, v any) error {
 	return bindQuery(r.URL.Query(), v)
+}
+
+// BindPathVar binds a single path variable to a protobuf field.
+func BindPathVar(target proto.Message, field, value string) error {
+	return bindQuery(url.Values{field: {value}}, target)
 }
 
 // DefaultRequestDecoder decodes the request body to object.
@@ -86,10 +74,7 @@ func DefaultRequestDecoder(r *http.Request, v any) error {
 		return errors.BadRequest("CODEC", fmt.Sprintf("unregister Content-Type: %s", r.Header.Get("Content-Type")))
 	}
 	data, err := io.ReadAll(r.Body)
-
-	// reset body.
 	r.Body = io.NopCloser(bytes.NewBuffer(data))
-
 	if err != nil {
 		return errors.BadRequest("CODEC", err.Error())
 	}
@@ -117,8 +102,8 @@ func DefaultResponseEncoder(w http.ResponseWriter, r *http.Request, v any) error
 		return err
 	}
 	if rd, ok := v.(Redirector); ok {
-		url, code := rd.Redirect()
-		http.Redirect(w, r, url, code)
+		u, code := rd.Redirect()
+		http.Redirect(w, r, u, code)
 		return nil
 	}
 	codec, _ := CodecForRequest(r, "Accept")
@@ -128,18 +113,15 @@ func DefaultResponseEncoder(w http.ResponseWriter, r *http.Request, v any) error
 	}
 	w.Header().Set("Content-Type", httputil.ContentType(codec.Name()))
 	_, err = w.Write(data)
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 // DefaultErrorEncoder encodes the error to the HTTP response.
 func DefaultErrorEncoder(w http.ResponseWriter, r *http.Request, err error) {
 	var rd *redirect
 	if errors.As(err, &rd) {
-		url, code := rd.Redirect()
-		http.Redirect(w, r, url, code)
+		u, code := rd.Redirect()
+		http.Redirect(w, r, u, code)
 		return
 	}
 	se := errors.FromError(err)
@@ -198,7 +180,6 @@ func decodeWithCodec(codec encoding.Codec, data []byte, v any) error {
 	default:
 		return codec.Unmarshal(data, v)
 	}
-
 	if msg, ok := v.(proto.Message); ok {
 		rv := reflect.ValueOf(v)
 		if rv.Kind() == reflect.Pointer && rv.IsNil() {
@@ -206,17 +187,14 @@ func decodeWithCodec(codec encoding.Codec, data []byte, v any) error {
 		}
 		return codec.Unmarshal(data, msg)
 	}
-
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return codec.Unmarshal(data, v)
 	}
-
 	elem := rv.Type().Elem()
 	if elem.Kind() != reflect.Pointer || !elem.Implements(protoMessageType) {
 		return codec.Unmarshal(data, v)
 	}
-
 	target := rv.Elem()
 	if target.IsNil() {
 		target.Set(reflect.New(elem.Elem()))

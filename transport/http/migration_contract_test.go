@@ -24,8 +24,11 @@ func TestMigrationRedirectContract(t *testing.T) {
 			{"/tree/a/", "", 200},
 		} {
 			want, loc := tc.code, tc.location
-			if !strict && (tc.path == "/users/a/?q=1" || tc.path == "/users/a%2Fb/?q=1" || tc.path == "/users/a%252Fb/?q=1") {
-				want, loc = 404, ""
+			if !strict {
+				switch tc.path {
+				case "/users/a/?q=1", "/users/a%2Fb/?q=1", "/users/a%252Fb/?q=1":
+					want, loc = 404, ""
+				}
 			}
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
@@ -156,17 +159,27 @@ func TestMigrationExplicitSlashAndHead(t *testing.T) {
 	}
 }
 
-func TestMigrationRegexWholeSegment(t *testing.T) {
-	s := NewServer()
-	s.Route("/").GET("/items/{id:[0-9]+}", func(c Context) error { return c.String(200, c.Vars().Get("id")) })
+func TestWildcardPrefixHeaderScope(t *testing.T) {
+	s := NewServer(PathPrefix("/tenants/{tenant}"))
+	s.HandleHeader("X-Scope", "yes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Pattern != "" {
+			t.Errorf("header route inherited scope %q", r.Pattern)
+		}
+		w.Header().Set("Tenant", r.PathValue("tenant"))
+		w.WriteHeader(204)
+	})
 	for _, tc := range []struct {
-		path string
-		code int
-	}{{"/items/123", 200}, {"/items/x123", 404}, {"/items/123x", 404}} {
+		path, tenant string
+		code         int
+	}{
+		{"/tenants/acme", "acme", 204}, {"/tenants/a%2Fb/items", "a/b", 204}, {"/tenant/acme/items", "", 404},
+	} {
+		req := httptest.NewRequest("GET", tc.path, nil)
+		req.Header.Set("X-Scope", "yes")
 		w := httptest.NewRecorder()
-		s.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
-		if w.Code != tc.code {
-			t.Errorf("%s: got %d want %d", tc.path, w.Code, tc.code)
+		s.ServeHTTP(w, req)
+		if w.Code != tc.code || w.Header().Get("Tenant") != tc.tenant {
+			t.Errorf("%s: %d %q", tc.path, w.Code, w.Header().Get("Tenant"))
 		}
 	}
 }

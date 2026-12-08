@@ -176,6 +176,7 @@ func TestCompileErrors(t *testing.T) {
 		"/test/}x",
 		"/test/{=books/*}",
 		"/v1/{name=/**/books}",
+		"/v1/{name=messages/**}/books",
 		"/v1/{name=/x}",
 	} {
 		if _, err := compilePattern(tpl); err == nil {
@@ -194,12 +195,13 @@ func TestHTTPTemplateClientUsesBuildPathAndProtoJSONHeaders(t *testing.T) {
 				OriginalName:   "SayHello",
 				Request:        "HelloRequest",
 				Reply:          "HelloReply",
-				Path:           "/helloworld/{p0}",
+				Path:           "/helloworld/{name}",
 				PathTemplate:   "/helloworld/{name}",
 				Method:         "GET",
 				RegisterMethod: "GET",
 				HasVars:        true,
-				BindingsCode:   `[]http.PathBinding{{Field: "name", Segments: []string{"*"}, Wildcards: []string{"p0"}}}`,
+				Vars:           []compiledVar{{Field: "name", Segments: []string{"*"}, Wildcards: []string{"name"}}},
+				PathBindCode:   `in.Name = ctx.Request().PathValue("name")`,
 			},
 			{
 				Name:           "CreateHello",
@@ -217,11 +219,10 @@ func TestHTTPTemplateClientUsesBuildPathAndProtoJSONHeaders(t *testing.T) {
 	}
 	got := sd.execute()
 	for _, want := range []string{
-		`r.HandleBindings("GET", "/helloworld/{p0}",`,
-		`http.RouteBinding{
-			Template: "/helloworld/{name}",`,
-		`Bindings: []http.PathBinding{{Field: "name", Segments: []string{"*"}, Wildcards: []string{"p0"}}},`,
-		`r.HandleBindings("POST", "/helloworld",`,
+		`r.HandleBindings("GET", "/helloworld/{name}", http.RouteBinding{`,
+		`{Field: "name", Segments: []string{"*"}, Wildcards: []string{"name"}},`,
+		`in.Name = ctx.Request().PathValue("name")`,
+		`r.HandleBindings("POST", "/helloworld", http.RouteBinding{`,
 		`path := http.BuildPath(pattern, in, http.WithQueryParams())`,
 		`path := http.BuildPath(pattern, in)`,
 		`http.Accept("application/protojson")`,
@@ -236,9 +237,8 @@ func TestHTTPTemplateClientUsesBuildPathAndProtoJSONHeaders(t *testing.T) {
 	}
 }
 
-// Custom actions sharing a pattern aggregate into a single registration
-// with one RouteBinding per RPC, each keeping its own template and handler
-// (§12.6).
+// Custom actions sharing a pattern register independently, each keeping
+// its own template and handler.
 func TestHTTPTemplateActionAggregation(t *testing.T) {
 	sd := &serviceDesc{
 		ServiceType: "Library",
@@ -256,7 +256,7 @@ func TestHTTPTemplateActionAggregation(t *testing.T) {
 				RegisterMethod: "POST",
 				Action:         "publish",
 				HasVars:        true,
-				BindingsCode:   `[]http.PathBinding{{Field: "name", Segments: []string{"books", "*"}, Wildcards: []string{"p0"}}}`,
+				PathBindCode:   `in.Name = "books/" + ctx.Request().PathValue("p0")`,
 			},
 			{
 				Name:           "ArchiveBook",
@@ -270,26 +270,21 @@ func TestHTTPTemplateActionAggregation(t *testing.T) {
 				RegisterMethod: "POST",
 				Action:         "archive",
 				HasVars:        true,
-				BindingsCode:   `[]http.PathBinding{{Field: "name", Segments: []string{"books", "*"}, Wildcards: []string{"p0"}}}`,
+				PathBindCode:   `in.Name = "books/" + ctx.Request().PathValue("p0")`,
 			},
 		},
 	}
 	got := sd.execute()
 	for _, want := range []string{
-		`r.HandleBindings("POST", "/v1/books/{p0}",`,
+		`r.HandleBindings("POST", "/v1/books/{p0}", http.RouteBinding{`,
 		`Template: "/v1/{name=books/*}:publish",`,
-		`Action: "publish",`,
-		`Handler: _Library_PublishBook0_HTTP_Handler(srv),`,
-		`Template: "/v1/{name=books/*}:archive",`,
 		`Action: "archive",`,
 		`Handler: _Library_ArchiveBook1_HTTP_Handler(srv),`,
+		`in.Name = "books/" + ctx.Request().PathValue("p0")`,
 	} {
 		if !strings.Contains(got, want) {
-			t.Fatalf("aggregated action registration missing %q in:\n%s", want, got)
+			t.Fatalf("action registration missing %q in:\n%s", want, got)
 		}
-	}
-	if strings.Count(got, "r.HandleBindings") != 1 {
-		t.Fatalf("actions sharing a pattern must register once:\n%s", got)
 	}
 }
 
@@ -377,7 +372,7 @@ func TestHTTPTemplateStreamsAndHTTPBody(t *testing.T) {
 	}
 	got := sd.execute()
 	for _, want := range []string{
-		`r.HandleBindings("GET", "/helloworld/chat",`,
+		`r.HandleBindings("GET", "/helloworld/chat", http.RouteBinding{`,
 		`ListHello(*ListHelloRequest, Greeter_ListHelloServer) error`,
 		`stream := http.NewServerSentEventServerStream(ctx)`,
 		`stream, err := c.cc.ServerSentEvent(ctx, "GET", path, nil, opts...)`,

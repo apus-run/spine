@@ -1,11 +1,5 @@
 package http
 
-// End-to-end tests for generated-code-shaped registrations via
-// Router.HandleBindings (PRD §12): plain and nested-field variables,
-// composite resource names, "**" captures with literal prefixes, and
-// custom-verb action dispatch, including the interaction with BuildPath
-// client-side template semantics.
-
 import (
 	"net/http"
 	"net/http/httptest"
@@ -14,276 +8,376 @@ import (
 	"github.com/apus-run/spine/v3/transport"
 )
 
-func newBindingServer(t *testing.T) (*Server, *[]string, *[]string) {
-	t.Helper()
-	hits := &[]string{}
-	ops := &[]string{}
+func TestNativeRoutingAndActions(t *testing.T) {
 	srv := NewServer()
 	r := srv.Route("/")
 
-	record := func(h HandlerFunc) HandlerFunc {
-		return func(ctx Context) error {
-			if tr, ok := transport.FromServerContext(ctx); ok {
-				if htr, ok := tr.(*Transport); ok {
-					*ops = append(*ops, htr.Operation()+"|"+htr.PathTemplate())
-				}
-			}
-			return h(ctx)
+	r.GET("/v1/users/{id}", func(c Context) error {
+		return c.String(200, "user:"+c.Request().PathValue("id"))
+	})
+	r.GET("/v1/messages/{rest...}", func(c Context) error {
+		return c.String(200, "msg:"+c.Request().PathValue("rest"))
+	})
+	r.HandleAction("POST", "/v1/books/{p0}", "publish", "/v1/{name=books/*}:publish", func(c Context) error {
+		tr, _ := transport.FromServerContext(c)
+		return c.String(200, "pub:"+c.Request().PathValue("p0")+"|"+tr.(Transporter).PathTemplate())
+	})
+	r.HandleAction("POST", "/v1/books/{p0}", "archive", "/v1/{name=books/*}:archive", func(c Context) error {
+		return c.String(200, "arc:"+c.Request().PathValue("p0"))
+	})
+	r.HandleAction("POST", "/v1/books/{p0}", "", "/v1/{name=books/*}", func(c Context) error {
+		return c.String(200, "plain:"+c.Request().PathValue("p0"))
+	})
+
+	for _, tc := range []struct {
+		method, path, body string
+		code               int
+	}{
+		{"GET", "/v1/users/42", "user:42", 200},
+		{"GET", "/v1/users/a%2Fb", "user:a/b", 200},
+		{"GET", "/v1/messages/a/b/c", "msg:a/b/c", 200},
+		{"POST", "/v1/books/42:publish", "pub:42|/v1/{name=books/*}:publish", 200},
+		{"POST", "/v1/books/42:archive", "arc:42", 200},
+		{"POST", "/v1/books/42", "plain:42", 200},
+		{"POST", "/v1/books/42:unknown", "", 404},
+		{"DELETE", "/v1/users/42", "", 405},
+	} {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.code || (tc.code == 200 && w.Body.String() != tc.body) {
+			t.Errorf("%s %s: got %d %q want %d %q", tc.method, tc.path, w.Code, w.Body.String(), tc.code, tc.body)
 		}
 	}
-
-	// GET /v1/users/{id} — plain variable.
-	r.HandleBindings("GET", "/v1/users/{p0}",
-		RouteBinding{
-			Template: "/v1/users/{id}",
-			Bindings: []PathBinding{{Field: "id", Segments: []string{"*"}, Wildcards: []string{"p0"}}},
-			Handler: record(func(ctx Context) error {
-				*hits = append(*hits, "get-user:"+ctx.Vars().Get("id"))
-				return nil
-			}),
-		})
-
-	// GET /v1/books/{book.name} — nested field renamed to p0.
-	r.HandleBindings("GET", "/v1/books/{p0}",
-		RouteBinding{
-			Template: "/v1/books/{book.name}",
-			Bindings: []PathBinding{{Field: "book.name", Segments: []string{"*"}, Wildcards: []string{"p0"}}},
-			Handler: record(func(ctx Context) error {
-				*hits = append(*hits, "get-book:"+ctx.Vars().Get("book.name"))
-				return nil
-			}),
-		})
-
-	// GET /v1/projects/{p0}/books/{p1} — composite resource name.
-	r.HandleBindings("GET", "/v1/projects/{p0}/books/{p1}",
-		RouteBinding{
-			Template: "/v1/{name=projects/*/books/*}",
-			Bindings: []PathBinding{{Field: "name", Segments: []string{"projects", "*", "books", "*"}, Wildcards: []string{"p0", "p1"}}},
-			Handler: record(func(ctx Context) error {
-				*hits = append(*hits, "get-resource:"+ctx.Vars().Get("name"))
-				return nil
-			}),
-		})
-
-	// GET /v1/messages/{p0...} — "**" with the literal prefix re-attached.
-	r.HandleBindings("GET", "/v1/messages/{p0...}",
-		RouteBinding{
-			Template: "/v1/{name=messages/**}",
-			Bindings: []PathBinding{{Field: "name", Segments: []string{"messages", "**"}, Wildcards: []string{"p0"}}},
-			Handler: record(func(ctx Context) error {
-				*hits = append(*hits, "list-messages:"+ctx.Vars().Get("name"))
-				return nil
-			}),
-		})
-
-	// POST /v1/books/{p0} — custom actions plus a plain binding sharing the
-	// pattern; dispatch selects by suffix (§12.6).
-	r.HandleBindings("POST", "/v1/books/{p0}",
-		RouteBinding{
-			Template: "/v1/{name=books/*}:publish",
-			Action:   "publish",
-			Bindings: []PathBinding{{Field: "name", Segments: []string{"books", "*"}, Wildcards: []string{"p0"}}},
-			Handler: record(func(ctx Context) error {
-				*hits = append(*hits, "publish:"+ctx.Vars().Get("name"))
-				return nil
-			}),
-		},
-		RouteBinding{
-			Template: "/v1/{name=books/*}:archive",
-			Action:   "archive",
-			Bindings: []PathBinding{{Field: "name", Segments: []string{"books", "*"}, Wildcards: []string{"p0"}}},
-			Handler: record(func(ctx Context) error {
-				*hits = append(*hits, "archive:"+ctx.Vars().Get("name"))
-				return nil
-			}),
-		},
-		RouteBinding{
-			Template: "/v1/{name=books/*}",
-			Bindings: []PathBinding{{Field: "name", Segments: []string{"books", "*"}, Wildcards: []string{"p0"}}},
-			Handler: record(func(ctx Context) error {
-				*hits = append(*hits, "update:"+ctx.Vars().Get("name"))
-				return nil
-			}),
-		})
-
-	return srv, hits, ops
 }
 
-func TestRouteBinding_EndToEnd(t *testing.T) {
-	srv, hits, ops := newBindingServer(t)
+func TestPlainAndActionCoexistence(t *testing.T) {
+	// Plain registered first, then action with different wildcard name.
+	srv1 := NewServer()
+	r1 := srv1.Route("/")
+	r1.POST("/v1/books/{id}", func(c Context) error {
+		return c.String(200, "plain:"+c.Request().PathValue("id"))
+	})
+	r1.HandleAction("POST", "/v1/books/{p0}", "publish", "/v1/{name=books/*}:publish", func(c Context) error {
+		return c.String(200, "pub:"+c.Request().PathValue("p0"))
+	})
 
-	cases := []struct {
-		method, path string
-		code         int
-		want         string
-		opTemplate   string
-	}{
-		// Plain and nested variables (§12.2, §12.3).
-		{http.MethodGet, "/v1/users/42", 200, "get-user:42", "/v1/users/{id}"},
-		{http.MethodGet, "/v1/books/hobbit", 200, "get-book:hobbit", "/v1/books/{book.name}"},
-		// Composite resource name reassembles the full name (§12.4).
-		{http.MethodGet, "/v1/projects/acme/books/42", 200, "get-resource:projects/acme/books/42", "/v1/{name=projects/*/books/*}"},
-		// "**" keeps the literal prefix and spans segments (§12.5).
-		{http.MethodGet, "/v1/messages/a/b/c", 200, "list-messages:messages/a/b/c", "/v1/{name=messages/**}"},
-		{http.MethodGet, "/v1/messages/", 200, "list-messages:messages/", "/v1/{name=messages/**}"},
-		// Custom actions dispatch by suffix and strip it from the resource
-		// (§12.6); a request without suffix hits the plain binding.
-		{http.MethodPost, "/v1/books/42:publish", 200, "publish:books/42", "/v1/{name=books/*}:publish"},
-		{http.MethodPost, "/v1/books/42:archive", 200, "archive:books/42", "/v1/{name=books/*}:archive"},
-		{http.MethodPost, "/v1/books/42", 200, "update:books/42", "/v1/{name=books/*}"},
-		// Encoded action separator decodes to the same dispatch (§12.6).
-		{http.MethodPost, "/v1/books/42%3Apublish", 200, "publish:books/42", "/v1/{name=books/*}:publish"},
-		// Resource names containing ":" keep everything before the last
-		// colon as the resource.
-		{http.MethodPost, "/v1/books/a%3Ab:publish", 200, "publish:books/a:b", "/v1/{name=books/*}:publish"},
-		// Unknown action: 404, like the previous per-route regex behavior.
-		{http.MethodPost, "/v1/books/42:explode", 404, "", ""},
-		// Method mismatch keeps native 405 + Allow.
-		{http.MethodDelete, "/v1/users/42", 405, "", ""},
+	// Action registered first, then plain with different wildcard name.
+	srv2 := NewServer()
+	r2 := srv2.Route("/")
+	r2.HandleAction("POST", "/v1/books/{id}", "publish", "/v1/books/{id}:publish", func(c Context) error {
+		return c.String(200, "pub:"+c.Request().PathValue("id"))
+	})
+	r2.HandleAction("POST", "/v1/books/{p0}", "archive", "/v1/{name=books/*}:archive", func(c Context) error {
+		return c.String(200, "arc:"+c.Request().PathValue("p0"))
+	})
+	r2.POST("/v1/books/{book_id}", func(c Context) error {
+		return c.String(200, "plain:"+c.Request().PathValue("book_id"))
+	})
+
+	for name, srv := range map[string]*Server{"plain-first": srv1, "action-first": srv2} {
+		for _, tc := range []struct {
+			path, body string
+			code       int
+		}{
+			{"/v1/books/42", "plain:42", 200},
+			{"/v1/books/42:publish", "pub:42", 200},
+			{"/v1/books/42:unknown", "", 404},
+		} {
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, httptest.NewRequest("POST", tc.path, nil))
+			if w.Code != tc.code || (tc.code == 200 && w.Body.String() != tc.body) {
+				t.Errorf("%s %s: got %d %q want %d %q", name, tc.path, w.Code, w.Body.String(), tc.code, tc.body)
+			}
+		}
+	}
+	w := httptest.NewRecorder()
+	srv2.ServeHTTP(w, httptest.NewRequest("POST", "/v1/books/42:archive", nil))
+	if w.Code != 200 || w.Body.String() != "arc:42" {
+		t.Errorf("action-first archive: got %d %q", w.Code, w.Body.String())
+	}
+}
+
+func TestFreezeOnStart(t *testing.T) {
+	srv := NewServer()
+	srv.HandleFunc("/ok", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest("GET", "/ok", nil))
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic when registering route after server started")
+		}
+	}()
+	srv.HandleFunc("/late", func(http.ResponseWriter, *http.Request) {})
+}
+
+func TestWithGRPCSinglePortDispatch(t *testing.T) {
+	grpcCalled := false
+	grpcStub := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		grpcCalled = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("grpc-ok"))
+	})
+
+	srv := NewServer(WithGRPC(grpcStub))
+	for _, mediaType := range []string{"application/grpc-web+json", "application/grpc-web-text+proto"} {
+		srv.HandleHeader("Content-Type", mediaType, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	}
+	srv.Route("/").GET("/ping", func(c Context) error {
+		return c.String(200, "http-ok")
+	})
+
+	if srv.Server.Protocols == nil || !srv.Server.Protocols.HTTP1() || !srv.Server.Protocols.HTTP2() || !srv.Server.Protocols.UnencryptedHTTP2() {
+		t.Fatalf("expected HTTP1, HTTP2 and UnencryptedHTTP2 enabled on Protocols")
 	}
 
-	for _, c := range cases {
-		*hits = nil
-		*ops = nil
-		req := httptest.NewRequest(c.method, c.path, nil)
+	// Regular HTTP request goes to HTTP mux.
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest("GET", "/ping", nil))
+	if w.Code != 200 || w.Body.String() != "http-ok" || grpcCalled {
+		t.Fatalf("http path: code=%d body=%q grpcCalled=%v", w.Code, w.Body.String(), grpcCalled)
+	}
+
+	for _, tc := range []struct {
+		contentType string
+		major       int
+		wantGRPC    bool
+	}{
+		{"application/grpc", 2, true}, {"application/grpc+proto", 2, true}, {"application/grpc; charset=utf-8", 2, true},
+		{"application/grpc-web+json", 1, false}, {"application/grpc-web+json", 2, false}, {"application/grpc-web-text+proto", 2, false},
+	} {
+		req := httptest.NewRequest("POST", "/pkg.Svc/Method", nil)
+		req.ProtoMajor = tc.major
+		req.Header.Set("Content-Type", tc.contentType)
+		grpcCalled = false
 		w := httptest.NewRecorder()
 		srv.ServeHTTP(w, req)
-		if w.Code != c.code {
-			t.Fatalf("%s %s: want %d, got %d (body %q)", c.method, c.path, c.code, w.Code, w.Body.String())
-		}
-		if c.want != "" {
-			if len(*hits) != 1 || (*hits)[0] != c.want {
-				t.Fatalf("%s %s: handler outcome %v, want [%s]", c.method, c.path, *hits, c.want)
-			}
-			if len(*ops) != 1 || (*ops)[0] != c.opTemplate+"|"+c.opTemplate {
-				t.Fatalf("%s %s: transport metadata %v, want %q", c.method, c.path, *ops, c.opTemplate)
-			}
-		} else if len(*hits) != 0 {
-			t.Fatalf("%s %s: no handler should run, got %v", c.method, c.path, *hits)
-		}
-	}
-
-	// 405 responses carry Allow.
-	req := httptest.NewRequest(http.MethodDelete, "/v1/users/42", nil)
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, req)
-	if allow := w.Header().Get("Allow"); allow == "" {
-		t.Fatal("405 must carry Allow")
-	}
-}
-
-// WalkRoute lists every logical binding with its original template, in
-// registration order.
-func TestRouteBinding_WalkRoute(t *testing.T) {
-	srv, _, _ := newBindingServer(t)
-	var seen []RouteInfo
-	if err := srv.WalkRoute(func(r RouteInfo) error {
-		seen = append(seen, r)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	want := []RouteInfo{
-		{Method: "GET", Path: "/v1/users/{id}"},
-		{Method: "GET", Path: "/v1/books/{book.name}"},
-		{Method: "GET", Path: "/v1/{name=projects/*/books/*}"},
-		{Method: "GET", Path: "/v1/{name=messages/**}"},
-		{Method: "POST", Path: "/v1/{name=books/*}:publish"},
-		{Method: "POST", Path: "/v1/{name=books/*}:archive"},
-		{Method: "POST", Path: "/v1/{name=books/*}"},
-	}
-	if len(seen) != len(want) {
-		t.Fatalf("walk = %+v, want %+v", seen, want)
-	}
-	for i := range want {
-		if seen[i] != want[i] {
-			t.Fatalf("walk[%d] = %+v, want %+v", i, seen[i], want[i])
+		if grpcCalled != tc.wantGRPC || w.Code != 200 {
+			t.Errorf("HTTP/%d %s: gRPC=%v status=%d", tc.major, tc.contentType, grpcCalled, w.Code)
 		}
 	}
 }
 
-// BindVars through DefaultRequestVars sees the business field names of the
-// selected binding (§5.5), including composite values and no double
-// decoding.
-func TestRouteBinding_BindVars(t *testing.T) {
-	type msg struct {
-		Name string `json:"name"`
-		Book struct {
-			Name string `json:"name"`
-		} `json:"book"`
-	}
+func TestSwappedWildcardRemapping(t *testing.T) {
 	srv := NewServer()
 	r := srv.Route("/")
-	var got msg
-	r.HandleBindings("GET", "/v1/books/{p0}",
-		RouteBinding{
-			Template: "/v1/books/{book.name}",
-			Bindings: []PathBinding{{Field: "book.name", Segments: []string{"*"}, Wildcards: []string{"p0"}}},
-			Handler: func(ctx Context) error {
-				if err := ctx.BindVars(&got); err != nil {
+	r.POST("/v1/{a}/{b}", func(c Context) error {
+		return c.String(200, c.Request().PathValue("a")+"-"+c.Request().PathValue("b"))
+	})
+	r.HandleAction("POST", "/v1/{b}/{a}", "swap", "/v1/{b}/{a}:swap", func(c Context) error {
+		return c.String(200, c.Request().PathValue("b")+"-"+c.Request().PathValue("a"))
+	})
+
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest("POST", "/v1/first/second:swap", nil))
+	if w.Code != 200 || w.Body.String() != "first-second" {
+		t.Fatalf("swapped wildcards: got %d %q want 200 %q", w.Code, w.Body.String(), "first-second")
+	}
+}
+
+func TestRemappedVarsFollowSelectedRoute(t *testing.T) {
+	for _, actionFirst := range []bool{true, false} {
+		srv := NewServer()
+		r := srv.Route("/")
+		handler := func(name string) HandlerFunc {
+			return func(c Context) error {
+				// Vars and BindVars must both use the selected route's field names.
+				vars := c.Vars()
+				if len(vars) != 1 || vars.Get(name) != "42" {
+					t.Errorf("vars for %s: %v", name, vars)
+				}
+				var v struct {
+					ID   string `json:"id"`
+					Book string `json:"book"`
+				}
+				if err := c.BindVars(&v); err != nil {
 					return err
 				}
-				return nil
-			},
-		})
-	r.HandleBindings("GET", "/v1/messages/{p0...}",
-		RouteBinding{
-			Template: "/v1/{name=messages/**}",
-			Bindings: []PathBinding{{Field: "name", Segments: []string{"messages", "**"}, Wildcards: []string{"p0"}}},
-			Handler: func(ctx Context) error {
-				got.Name = ctx.Vars().Get("name")
-				return nil
-			},
-		})
-
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/books/a%25b", nil))
-	if w.Code != 200 || got.Book.Name != "a%b" {
-		t.Fatalf("BindVars nested field: %d %+v", w.Code, got)
-	}
-
-	got = msg{}
-	w = httptest.NewRecorder()
-	srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/messages/x%2Fy", nil))
-	if w.Code != 200 || got.Name != "messages/x/y" {
-		t.Fatalf("BindVars composite: %d %q", w.Code, got.Name)
+				return c.String(200, v.ID+"|"+v.Book)
+			}
+		}
+		action := func() { r.HandleAction("POST", "/books/{book}", "publish", "/books/{book}:publish", handler("book")) }
+		plain := func() { r.POST("/books/{id}", handler("id")) }
+		if actionFirst {
+			action()
+			plain()
+		} else {
+			plain()
+			action()
+		}
+		for path, want := range map[string]string{"/books/42": "42|", "/books/42:publish": "|42"} {
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, httptest.NewRequest("POST", path, nil))
+			if w.Code != 200 || w.Body.String() != want {
+				t.Fatalf("actionFirst=%t %s: %d %q", actionFirst, path, w.Code, w.Body.String())
+			}
+		}
 	}
 }
 
-// BuildPath (client) and the server binding semantics agree on the same
-// original template (§12.8).
-func TestRouteBinding_BuildPathConsistency(t *testing.T) {
-	srv, hits, _ := newBindingServer(t)
-	type bookID struct {
-		Name string `json:"name"`
+func TestRepeatedLegacyWildcard(t *testing.T) {
+	srv := NewServer()
+	srv.Route("/").GET("/from/{id}/to/{id}", func(c Context) error {
+		return c.String(200, c.Vars().Get("id"))
+	})
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, httptest.NewRequest("GET", "/from/a/to/b", nil))
+	if w.Code != 200 || w.Body.String() != "b" {
+		t.Fatalf("status=%d id=%q", w.Code, w.Body.String())
 	}
-	for _, tpl := range []string{
-		"/v1/{name=messages/**}",
-		"/v1/{name=books/*}:publish",
-		"/v1/{name=projects/*/books/*}",
-	} {
-		*hits = nil
-		path := BuildPath(tpl, &bookID{Name: "messages/a/b"})
-		var want string
-		switch tpl {
-		case "/v1/{name=messages/**}":
-			want = "list-messages:messages/a/b"
-		case "/v1/{name=books/*}:publish":
-			path = BuildPath(tpl, &bookID{Name: "books/42"})
-			want = "publish:books/42"
-		case "/v1/{name=projects/*/books/*}":
-			path = BuildPath(tpl, &bookID{Name: "projects/acme/books/42"})
-			want = "get-resource:projects/acme/books/42"
+}
+
+func TestVarsEditsReachBindings(t *testing.T) {
+	srv := NewServer()
+	r := srv.Route("/")
+	handler := func(c Context) error {
+		c.Vars().Set("id", "normalized")
+		var v struct {
+			ID string `json:"id"`
 		}
-		method := http.MethodGet
-		if want == "publish:books/42" {
-			method = http.MethodPost
+		if err := c.BindVars(&v); err != nil {
+			return err
 		}
-		req := httptest.NewRequest(method, path, nil)
+		return c.String(200, v.ID)
+	}
+	r.GET("/native/{id}", handler)
+	r.HandleBindings("GET", "/compiled/{p0}", RouteBinding{
+		Template: "/compiled/{id}", Bindings: []PathBinding{{Field: "id", Segments: []string{"*"}, Wildcards: []string{"p0"}}}, Handler: handler,
+	})
+	for _, path := range []string{"/native/42", "/compiled/42"} {
 		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, req)
-		if w.Code != 200 || len(*hits) != 1 || (*hits)[0] != want {
-			t.Fatalf("BuildPath %s -> %s: %d %v, want %s", tpl, path, w.Code, *hits, want)
+		srv.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 || w.Body.String() != "normalized" {
+			t.Errorf("%s: %d %q", path, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestRejectedExactRoutesDoNotRedirect(t *testing.T) {
+	for _, custom := range []bool{false, true} {
+		s := NewServer()
+		if custom {
+			s = NewServer(NotFoundHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("rejected")) })))
+		}
+		for _, p := range []string{"/items/{id:[0-9]+}", "/items/{id:[0-9]+}/"} {
+			s.Route("/").GET(p, func(c Context) error { return c.String(200, "ok") })
+		}
+		for _, p := range []string{"/items/no", "/items/no/"} {
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequest("GET", p, nil))
+			if w.Code != 404 || w.Header().Get("Location") != "" || (custom && w.Body.String() != "rejected") {
+				t.Errorf("custom=%t %s: %d %q %q", custom, p, w.Code, w.Header().Get("Location"), w.Body.String())
+			}
+		}
+	}
+}
+
+func TestNestedServerVarsBelongToSelectedRoute(t *testing.T) {
+	for _, readOuterFirst := range []bool{true, false} {
+		outer, inner := NewServer(), NewServer()
+		inner.Route("/").GET("/books/{inner}", func(c Context) error {
+			vars := c.Vars()
+			if len(vars) != 1 || vars.Get("inner") != "42" {
+				t.Errorf("inner vars: %v", vars)
+			}
+			vars.Set("inner", "updated")
+			var bound struct {
+				Inner string `json:"inner"`
+			}
+			if err := c.BindVars(&bound); err != nil {
+				return err
+			}
+			return c.String(200, bound.Inner)
+		})
+		outer.Route("/").GET("/books/{outer}", func(c Context) error {
+			if readOuterFirst {
+				c.Vars().Set("outer", "before")
+			}
+			inner.ServeHTTP(c.Response(), c.Request())
+			want := "42"
+			if readOuterFirst {
+				want = "before"
+			}
+			if vars := c.Vars(); len(vars) != 1 || vars.Get("outer") != want {
+				t.Errorf("outer vars after forwarding: %v", vars)
+			}
+			return nil
+		})
+		w := httptest.NewRecorder()
+		outer.ServeHTTP(w, httptest.NewRequest("GET", "/books/42", nil))
+		if w.Code != 200 || w.Body.String() != "updated" {
+			t.Fatalf("readOuterFirst=%t: %d %q", readOuterFirst, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestGlobalFilterRunsBeforeProtocolDispatch(t *testing.T) {
+	for _, mediaType := range []string{"application/json", "application/grpc", "application/grpc-web+json"} {
+		for _, reject := range []bool{false, true} {
+			filters, httpCalls, grpcCalls := 0, 0, 0
+			srv := NewServer(Filter(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					filters++
+					w.Header().Set("X-Trace", "filter")
+					if reject {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			}), WithGRPC(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				grpcCalls++
+				if _, hasDeadline := r.Context().Deadline(); hasDeadline {
+					t.Error("HTTP timeout applied to native gRPC")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})))
+			srv.HandleFunc("/test", func(w http.ResponseWriter, _ *http.Request) { httpCalls++; w.WriteHeader(http.StatusNoContent) })
+			req := httptest.NewRequest("POST", "/test", nil)
+			req.ProtoMajor = 2
+			req.Header.Set("Content-Type", mediaType)
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, req)
+			wantStatus, wantHTTP, wantGRPC := http.StatusForbidden, 0, 0
+			if !reject {
+				wantStatus = http.StatusNoContent
+				if mediaType == "application/grpc" {
+					wantGRPC = 1
+				} else {
+					wantHTTP = 1
+				}
+			}
+			if filters != 1 || w.Header().Get("X-Trace") != "filter" || w.Code != wantStatus || httpCalls != wantHTTP || grpcCalls != wantGRPC {
+				t.Errorf("type=%s reject=%t: filters=%d status=%d trace=%q HTTP=%d gRPC=%d", mediaType, reject, filters, w.Code, w.Header().Get("X-Trace"), httpCalls, grpcCalls)
+			}
+		}
+	}
+}
+
+func TestNestedServerRequestHeaders(t *testing.T) {
+	outer, inner := NewServer(), NewServer()
+	inner.Route("/").GET("/test", func(c Context) error {
+		tr, _ := transport.FromServerContext(c)
+		c.Header().Set("X-Phase", "handler")
+		if got := tr.RequestHeader().Get("X-Phase"); got != "handler" {
+			t.Errorf("transport after handler write: %q", got)
+		}
+		tr.RequestHeader().Set("X-Phase", "transport")
+		return c.String(200, c.Header().Get("X-Phase"))
+	})
+	outer.Route("/").GET("/test", func(c Context) error {
+		c.Header().Set("X-Phase", "outer")
+		inner.ServeHTTP(c.Response(), c.Request())
+		if got := c.Header().Get("X-Phase"); got != "outer" {
+			t.Errorf("outer header after forwarding: %q", got)
+		}
+		return nil
+	})
+	w := httptest.NewRecorder()
+	outer.ServeHTTP(w, httptest.NewRequest("GET", "/test", nil))
+	if w.Code != 200 || w.Body.String() != "transport" {
+		t.Fatalf("inner response: %d %q", w.Code, w.Body.String())
 	}
 }

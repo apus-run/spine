@@ -80,6 +80,7 @@ type serverStream struct {
 	writeMu   sync.Mutex
 	upgrader  websocket.Upgrader
 	bodyField string
+	bindVars  func(any) error
 }
 
 // ServerStreamOption customizes a server stream created by the HTTP transport.
@@ -111,10 +112,11 @@ func NewServerSentEventServerStream(ctx Context) ServerStream {
 // NewWebSocketServerStream upgrades the current request and returns a WebSocket stream.
 func NewWebSocketServerStream(ctx Context, opts ...ServerStreamOption) (ServerStream, error) {
 	s := &serverStream{
-		ctx:  detachStreamContext(ctx),
-		req:  ctx.Request(),
-		res:  ctx.Response(),
-		mode: streamModeWebSocket,
+		ctx:      detachStreamContext(ctx),
+		req:      ctx.Request(),
+		res:      ctx.Response(),
+		mode:     streamModeWebSocket,
+		bindVars: ctx.BindVars,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -228,9 +230,10 @@ func (s *serverStream) Recv(m any) error {
 		if err := DefaultRequestQuery(s.req, m); err != nil {
 			return err
 		}
-		if err := DefaultRequestVars(s.req, m); err != nil {
-			return err
+		if s.bindVars != nil {
+			return s.bindVars(m)
 		}
+		return DefaultRequestVars(s.req, m)
 	}
 	return nil
 }
@@ -669,7 +672,6 @@ func (client *Client) ServerSentEvent(ctx context.Context, method, path string, 
 	prepareClientRequest(client, req, contentType, c)
 	ctx = transport.NewClientContext(ctx, &Transport{
 		endpoint:     client.opts.endpoint,
-		reqHeader:    headerCarrier(req.Header),
 		operation:    c.operation,
 		request:      req,
 		pathTemplate: c.pathTemplate,
@@ -736,7 +738,6 @@ func (client *Client) WebSocket(ctx context.Context, path string, opts ...CallOp
 	req.Header = header
 	ctx = transport.NewClientContext(ctx, &Transport{
 		endpoint:     client.opts.endpoint,
-		reqHeader:    headerCarrier(req.Header),
 		operation:    c.operation,
 		request:      req,
 		pathTemplate: c.pathTemplate,

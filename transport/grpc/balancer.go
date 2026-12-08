@@ -7,6 +7,7 @@ import (
 
 	"github.com/apus-run/spine/v3/registry"
 	"github.com/apus-run/spine/v3/selector"
+	"github.com/apus-run/spine/v3/selector/wrr"
 	"github.com/apus-run/spine/v3/transport"
 )
 
@@ -20,11 +21,12 @@ var (
 )
 
 func init() {
+	if selector.GlobalSelector() == nil {
+		selector.SetGlobalSelector(wrr.NewBuilder())
+	}
 	b := base.NewBalancerBuilder(
 		balancerName,
-		&balancerBuilder{
-			builder: selector.GlobalSelector(),
-		},
+		&balancerBuilder{},
 		base.Config{HealthCheck: true},
 	)
 	balancer.Register(b)
@@ -48,8 +50,15 @@ func (b *balancerBuilder) Build(info base.PickerBuildInfo) balancer.Picker {
 			subConn: conn,
 		})
 	}
+	builder := b.builder
+	if builder == nil {
+		builder = selector.GlobalSelector()
+	}
+	if builder == nil {
+		builder = wrr.NewBuilder()
+	}
 	p := &balancerPicker{
-		selector: b.builder.Build(),
+		selector: builder.Build(),
 	}
 	p.selector.Apply(nodes)
 	return p

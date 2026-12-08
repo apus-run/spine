@@ -73,25 +73,16 @@ func (s *Server) streamServerInterceptor() grpc.StreamServerInterceptor {
 		defer cancel()
 		md, _ := grpcmd.FromIncomingContext(ctx)
 		replyHeader := grpcmd.MD{}
-		ctx = transport.NewServerContext(ctx, &Transport{
-			endpoint:    s.endpoint.String(),
+		tr := &Transport{
 			operation:   info.FullMethod,
 			reqHeader:   headerCarrier(md),
 			replyHeader: headerCarrier(replyHeader),
-		})
-
-		h := func(_ context.Context, _ any) (any, error) {
-			return handler(srv, ss), nil
 		}
-
-		if next := s.streamMiddleware.Match(info.FullMethod); len(next) > 0 {
-			middleware.Chain(next...)(h)
+		if s.endpoint != nil {
+			tr.endpoint = s.endpoint.String()
 		}
-
-		ctx = context.WithValue(ctx, stream{
-			ServerStream:     ss,
-			streamMiddleware: s.streamMiddleware,
-		}, ss)
+		ctx = transport.NewServerContext(ctx, tr)
+		ctx = context.WithValue(ctx, streamKey{}, ss)
 		ws := NewWrappedStream(ctx, ss, s.streamMiddleware)
 
 		err := handler(srv, ws)
@@ -102,13 +93,12 @@ func (s *Server) streamServerInterceptor() grpc.StreamServerInterceptor {
 	}
 }
 
-type stream struct {
-	grpc.ServerStream
-	streamMiddleware matcher.Matcher
-}
+type streamKey struct{}
 
+// GetStream returns the underlying grpc.ServerStream stored in ctx, or nil if absent.
 func GetStream(ctx context.Context) grpc.ServerStream {
-	return ctx.Value(stream{}).(grpc.ServerStream)
+	ss, _ := ctx.Value(streamKey{}).(grpc.ServerStream)
+	return ss
 }
 
 func (w *wrappedStream) SendMsg(m any) error {

@@ -84,7 +84,7 @@ func TestContextResponse(t *testing.T) {
 		router: &Router{srv: &Server{enc: DefaultResponseEncoder}},
 		req:    &http.Request{Method: http.MethodPost},
 		res:    res,
-		w:      responseWriter{200, res},
+		w:      responseWriter{code: 200, w: res},
 	}
 	if !reflect.DeepEqual(w.Response(), res) {
 		t.Errorf("expected %v, got %v", res, w.Response())
@@ -120,7 +120,7 @@ func TestResponseUnwrap(t *testing.T) {
 		router: &Router{srv: &Server{enc: f}},
 		req:    nil,
 		res:    res,
-		w:      responseWriter{200, res},
+		w:      responseWriter{code: 200, w: res},
 	}
 	err := w.Result(200, "ok")
 	if err != nil {

@@ -44,7 +44,7 @@ func TestTransport_Request(t *testing.T) {
 func TestTransport_RequestHeader(t *testing.T) {
 	v := headerCarrier{}
 	v.Set("a", "1")
-	o := &Transport{reqHeader: v}
+	o := &Transport{request: &http.Request{Header: http.Header(v)}}
 	if !reflect.DeepEqual("1", o.RequestHeader().Get("a")) {
 		t.Errorf("expect %v, got %v", "1", o.RequestHeader().Get("a"))
 	}

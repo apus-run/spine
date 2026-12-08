@@ -199,11 +199,15 @@ func NewClient(ctx context.Context, opts ...ClientOption) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	selector := selector.GlobalSelector().Build()
+	builder := selector.GlobalSelector()
+	if builder == nil {
+		builder = wrr.NewBuilder()
+	}
+	sel := builder.Build()
 	var r *resolver
 	if options.discovery != nil {
 		if target.Scheme == schemeDiscovery {
-			if r, err = newResolver(ctx, options.discovery, target, selector, options.block, insecure, options.subsetSize); err != nil {
+			if r, err = newResolver(ctx, options.discovery, target, sel, options.block, insecure, options.subsetSize); err != nil {
 				return nil, fmt.Errorf("[http client] new resolver failed for endpoint %q: %w", options.endpoint, err)
 			}
 		} else if _, _, err := host.ExtractHostPort(options.endpoint); err != nil {
@@ -220,7 +224,7 @@ func NewClient(ctx context.Context, opts ...ClientOption) (*Client, error) {
 			Timeout:   options.timeout,
 			Transport: options.transport,
 		},
-		selector: selector,
+		selector: sel,
 	}, nil
 }
 
@@ -264,7 +268,6 @@ func (client *Client) Invoke(ctx context.Context, method, path string, args any,
 	}
 	ctx = transport.NewClientContext(ctx, &Transport{
 		endpoint:     client.opts.endpoint,
-		reqHeader:    headerCarrier(req.Header),
 		operation:    c.operation,
 		request:      req,
 		pathTemplate: c.pathTemplate,

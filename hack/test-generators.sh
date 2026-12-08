@@ -42,10 +42,11 @@ protoc-gen-go-http --version
 "$work_dir/protoc/bin/protoc" \
   -I "$repo_root/internal/testdata/generators" -I "$repo_root/third_party" \
   -I "$repo_root" -I "$work_dir/protoc/include" \
+  --go_opt=apilevelMopaque/catalog.proto=API_OPAQUE \
   --go_out=paths=source_relative:"$work_dir/consumer" \
   --go-grpc_out=paths=source_relative:"$work_dir/consumer" \
   --go-http_out=paths=source_relative:"$work_dir/consumer" \
-  --go-errors_out=paths=source_relative:"$work_dir/consumer" fixture.proto nested.proto plain.proto codes/reasons.proto
+  --go-errors_out=paths=source_relative:"$work_dir/consumer" fixture.proto nested.proto plain.proto codes/reasons.proto opaque/catalog.proto in/child.proto
 [[ ! -f "$work_dir/consumer/plain_http.pb.go" ]] || { echo 'unannotated service generated HTTP bindings' >&2; exit 1; }
 [[ ! -f "$work_dir/consumer/plain_errors.pb.go" ]] || { echo 'unannotated enum generated error helpers' >&2; exit 1; }
 for scenario in invalid_code invalid_low_code invalid_names invalid_http invalid_stream_body; do
@@ -82,3 +83,10 @@ if grep -q 'github.com/apus-run/spine/cmd/protoc-gen-go-errors' <<< "$modules"; 
 fi
 go -C "$work_dir/consumer" test -v -race -count=1 -timeout=90s ./...
 go -C "$work_dir/consumer" vet ./...
+
+# Compile and exercise the same fixtures with direct Open API path assignments.
+"$work_dir/protoc/bin/protoc" \
+  -I "$repo_root/internal/testdata/generators" -I "$repo_root/third_party" \
+  -I "$repo_root" -I "$work_dir/protoc/include" \
+  --go-http_out=paths=source_relative,open_path_fields=true:"$work_dir/consumer" fixture.proto
+go -C "$work_dir/consumer" test -race -count=1 -timeout=90s ./...
