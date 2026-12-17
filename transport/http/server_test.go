@@ -533,8 +533,8 @@ func TestFirstNetworkRequestFreezesRoutes(t *testing.T) {
 			}()
 			t.Cleanup(func() {
 				_ = srv.Close()
-				if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
-					t.Errorf("serve: %v", err)
+				if serveErr := <-done; serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+					t.Errorf("serve: %v", serveErr)
 				}
 			})
 			client := http.Client{Timeout: 5 * time.Second}

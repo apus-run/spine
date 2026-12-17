@@ -41,8 +41,10 @@ func (r *Router) Group(prefix string, filters ...FilterFunc) *Router {
 	return newRouter(joinPath(r.prefix, prefix), r.srv, newFilters...)
 }
 
-// Handle registers a new route with a native ServeMux or legacy template and
-// HTTP method. A method of "*" matches every method; an empty method panics.
+// Handle registers a ServeMux or legacy path template. Overlapping paths
+// are tried in registration order. A rejected regex falls through to the
+// next candidate before filters run. Explicit HEAD and custom verbs retain
+// their own dispatch. A method of "*" matches all methods; "" panics.
 func (r *Router) Handle(method, relativePath string, h HandlerFunc, filters ...FilterFunc) {
 	if method == "" {
 		panic(fmt.Sprintf("invalid method %q for route %q: use \"*\" to match all methods", method, relativePath))
@@ -68,7 +70,7 @@ func (r *Router) HandleAction(method, pattern, action, template string, h Handle
 // HandlePrepared registers a compiled pattern. After wildcard remapping and
 // action selection, prepare may enrich the request or reject it with a 404.
 // Route and group filters see only the prepared, accepted request.
-func (r *Router) HandlePrepared(method, pattern, action, template string, prepare func(*http.Request) (*http.Request, bool), h HandlerFunc, filters ...FilterFunc) {
+func (r *Router) HandlePrepared(method, pattern, action, tpl string, prepare func(*http.Request) (*http.Request, bool), h HandlerFunc, filters ...FilterFunc) {
 	if method == "" {
 		panic(fmt.Sprintf("invalid method %q for route %q: use \"*\" to match all methods", method, pattern))
 	}
@@ -78,10 +80,11 @@ func (r *Router) HandlePrepared(method, pattern, action, template string, prepar
 	if method == "*" {
 		method = ""
 	}
-	fullPattern := r.srv.fullPath(joinPath(r.prefix, pattern))
-	fullTemplate := fullPattern
-	if template != "" {
-		fullTemplate = r.srv.fullPath(joinPath(r.prefix, template))
+	prefix := r.srv.fullPath(r.prefix)
+	fullPattern := joinPath(escapeRouteLiteral(prefix), pattern)
+	fullTemplate := joinPath(prefix, pattern)
+	if tpl != "" {
+		fullTemplate = joinPath(prefix, tpl)
 	}
 	r.srv.registerAction(method, fullPattern, action, routeEntry{template: fullTemplate, handler: next, prepare: prepare})
 }

@@ -200,7 +200,8 @@ func TestWebSocketStreamBindsPathQueryAndExchangesMessages(t *testing.T) {
 				return stream.Close(err)
 			}
 			return stream.Close(nil)
-		}})
+		},
+	})
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()

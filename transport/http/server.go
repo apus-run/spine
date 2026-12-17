@@ -42,13 +42,16 @@ func Filter(filters ...FilterFunc) ServerOption { return func(o *Server) { o.fil
 func RequestVarsDecoder(dec DecodeRequestFunc) ServerOption {
 	return func(o *Server) { o.decVars = dec }
 }
+
 func RequestQueryDecoder(dec DecodeRequestFunc) ServerOption {
 	return func(o *Server) { o.decQuery = dec }
 }
+
 func RequestDecoder(dec DecodeRequestFunc) ServerOption  { return func(o *Server) { o.decBody = dec } }
 func ResponseEncoder(en EncodeResponseFunc) ServerOption { return func(o *Server) { o.enc = en } }
 func ErrorEncoder(en EncodeErrorFunc) ServerOption       { return func(o *Server) { o.ene = en } }
 func TLSConfig(c *tls.Config) ServerOption               { return func(o *Server) { o.tlsConf = c } }
+
 func StrictSlash(strictSlash bool) ServerOption {
 	return func(o *Server) { o.strictSlash = strictSlash }
 }
@@ -95,12 +98,12 @@ type Server struct {
 
 	strictSlash      bool
 	prefix           string
-	mux              *http.ServeMux
+	native           nativeIndex
+	regexRoutes      regexIndex
 	scope            *http.ServeMux
 	frozen           atomic.Bool
 	headerRoutes     []headerRoute
 	routes           []RouteInfo
-	slots            map[string]*routeSlot
 	notFound         http.Handler
 	methodNotAllowed http.Handler
 	grpcHandler      http.Handler
@@ -118,13 +121,12 @@ func NewServer(opts ...ServerOption) *Server {
 		decBody:     DefaultRequestDecoder,
 		enc:         DefaultResponseEncoder,
 		ene:         DefaultErrorEncoder,
-		mux:         http.NewServeMux(),
-		slots:       make(map[string]*routeSlot),
 	}
 	for _, o := range opts {
 		o(srv)
 	}
 	if prefix := strings.TrimSuffix(srv.prefix, "/"); prefix != "" {
+		prefix = escapeRouteLiteral(prefix)
 		srv.scope = http.NewServeMux()
 		srv.scope.HandleFunc(prefix, srv.dispatch)
 		srv.scope.HandleFunc(prefix+"/", srv.dispatch)
@@ -148,7 +150,7 @@ func NewServer(opts ...ServerOption) *Server {
 		protocols.SetHTTP1(true)
 		protocols.SetHTTP2(true)
 		protocols.SetUnencryptedHTTP2(true)
-		srv.Server.Protocols = &protocols
+		srv.Protocols = &protocols
 	}
 	return srv
 }
@@ -238,6 +240,17 @@ func (s *Server) register(method, p string, h http.Handler) {
 		panic("invalid route path \"\": empty")
 	}
 	entry := routeEntry{template: p, handler: h}
+	if needsPathRegexp(p) {
+		validateMethod(method, p)
+		route, err := compilePathRegexp(method, p, entry, s.strictSlash)
+		if err != nil {
+			panic(err)
+		}
+		route.order = len(s.routes)
+		s.routes = append(s.routes, RouteInfo{Method: method, Path: p})
+		s.regexRoutes.add(route)
+		return
+	}
 	pattern, action := p, ""
 	if needsLegacyRoute(p) {
 		cr, err := CompileLegacyRoute(p)
@@ -246,13 +259,14 @@ func (s *Server) register(method, p string, h http.Handler) {
 		}
 		pattern, action, entry.prepare = cr.Pattern, cr.Action, legacyPrepare(cr)
 	}
+	pattern = escapeRouteLiteral(pattern)
 	s.registerAction(method, exactPattern(pattern), action, entry)
 }
 
 func (s *Server) registerPattern(pattern string, h http.Handler) {
 	s.assertNotFrozen()
+	s.attachSlot("", escapeRouteLiteral(pattern), "", routeEntry{template: pattern, handler: h})
 	s.routes = append(s.routes, RouteInfo{Path: pattern})
-	s.attachSlot(pattern, "", routeEntry{template: pattern, handler: h})
 }
 
 func (s *Server) registerAction(method, patternPath, action string, entry routeEntry) {
@@ -262,20 +276,14 @@ func (s *Server) registerAction(method, patternPath, action string, entry routeE
 	if method != "" {
 		pattern = method + " " + patternPath
 	}
+	s.attachSlot(method, pattern, action, entry)
 	s.routes = append(s.routes, RouteInfo{Method: method, Path: entry.template})
-	s.attachSlot(pattern, action, entry)
 }
 
-func (s *Server) attachSlot(pattern, action string, entry routeEntry) {
-	key := normalizePattern(pattern)
+func (s *Server) attachSlot(method, pattern, action string, entry routeEntry) {
+	entry.order = len(s.routes)
+	slot := s.native.register(method, pattern, entry.order)
 	wildcards := patternWildcards(pattern)
-	slot, ok := s.slots[key]
-	if !ok {
-		slot = &routeSlot{pattern: pattern, wildcardNames: wildcards}
-		s.slots[key] = slot
-		s.mux.Handle(pattern, slot)
-	}
-
 	if !slices.Equal(wildcards, slot.wildcardNames) {
 		entry.wildcards = wildcards
 		entry.pattern = pattern
@@ -287,14 +295,16 @@ func (s *Server) attachSlot(pattern, action string, entry routeEntry) {
 		return
 	}
 	if slot.actions == nil {
-		slot.actions = make(map[string]routeEntry)
+		s.native.hasActions = true
+		slot.actions = make(map[string]*routeEntry)
 	}
 	if _, exists := slot.actions[action]; !exists {
-		slot.actions[action] = entry
+		slot.actions[action] = &entry
 	}
 }
 
 type routeEntry struct {
+	order     int
 	pattern   string // selected pattern when wildcard names differ from the mux registration
 	prepare   func(*http.Request) (*http.Request, bool)
 	template  string
@@ -303,10 +313,13 @@ type routeEntry struct {
 }
 
 type routeSlot struct {
+	host          string
+	mux           *http.ServeMux
+	method        string
 	pattern       string
 	wildcardNames []string
 	plain         *routeEntry
-	actions       map[string]routeEntry
+	actions       map[string]*routeEntry
 }
 
 func (s *routeSlot) lastWildcard() string {
@@ -316,30 +329,31 @@ func (s *routeSlot) lastWildcard() string {
 	return s.wildcardNames[len(s.wildcardNames)-1]
 }
 
-func (s *routeSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	var entry *routeEntry
-	if s.actions == nil {
-		entry = s.plain
-	} else {
-		last := s.lastWildcard()
-		raw := r.PathValue(last)
-		resource, action := raw, ""
-		if i := strings.LastIndex(raw, ":"); i >= 0 {
-			resource, action = raw[:i], raw[i+1:]
-		}
-		if action == "" {
-			entry = s.plain
-		} else if found, ok := s.actions[action]; ok {
-			entry = &found
-			if last != "" {
-				r.SetPathValue(last, resource)
+func (s *routeSlot) selectEntry(raw string) (*routeEntry, string) {
+	if s.actions != nil {
+		if i := strings.LastIndexByte(raw, ':'); i >= 0 && i < len(raw)-1 {
+			if i == 0 && !strings.HasSuffix(s.pattern, "...}") {
+				return nil, ""
 			}
+			if found, ok := s.actions[raw[i+1:]]; ok {
+				return found, raw[:i]
+			}
+			return nil, ""
 		}
 	}
+	return s.plain, raw
+}
+
+func (s *routeSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	last := s.lastWildcard()
+	entry, resource := s.selectEntry(r.PathValue(last))
 	if entry == nil {
 		r.Pattern = ""
 		http.NotFound(w, r)
 		return
+	}
+	if s.actions != nil && last != "" {
+		r.SetPathValue(last, resource)
 	}
 	if n := len(entry.wildcards); n == 1 {
 		if entry.wildcards[0] != s.wildcardNames[0] {
@@ -359,13 +373,14 @@ func (s *routeSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if entry.pattern != "" {
 		r.Pattern = entry.pattern
 	}
+	entry.serve(w, r)
+}
+
+func (entry *routeEntry) serve(w http.ResponseWriter, r *http.Request) {
 	if entry.prepare != nil {
 		prepared, ok := entry.prepare(r)
 		if !ok {
 			r.Pattern = ""
-			if sw, ok := w.(*statusWriter); ok {
-				sw.rejected = true
-			}
 			http.NotFound(w, r)
 			return
 		}
@@ -457,51 +472,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.mux.ServeHTTP(w, r)
-}
-
-func (s *Server) strictSlashRedirect(r *http.Request) (string, bool) {
-	p := r.URL.EscapedPath()
-	if p == "" || p == "/" || p == "*" {
-		return "", false
-	}
-	alt := p + "/"
-	if strings.HasSuffix(p, "/") {
-		alt = strings.TrimSuffix(p, "/")
-	}
-	probe := r.Clone(r.Context())
-	probe.URL.Path, _ = url.PathUnescape(alt)
-	probe.URL.RawPath = alt
-	h, pattern := s.mux.Handler(probe)
-	if pattern == "" {
-		return "", false
-	}
-	slot, ok := h.(*routeSlot)
-	if !ok || strings.HasSuffix(slot.pattern, "/") || strings.Contains(slot.pattern, "...}") {
-		return "", false
-	}
-	if slot.actions != nil {
-		raw, err := url.PathUnescape(alt[strings.LastIndex(alt, "/")+1:])
-		if err != nil {
-			return "", false
-		}
-		action := ""
-		if i := strings.LastIndex(raw, ":"); i >= 0 {
-			action = raw[i+1:]
-		}
-		if action == "" {
-			if slot.plain == nil {
-				return "", false
-			}
-		} else if _, ok := slot.actions[action]; !ok {
-			return "", false
-		}
-	}
-	loc := alt
-	if r.URL.RawQuery != "" {
-		loc += "?" + r.URL.RawQuery
-	}
-	return loc, true
+	s.serveRoutes(w, r)
 }
 
 type statusWriter struct {
@@ -509,7 +480,6 @@ type statusWriter struct {
 	srv         *Server
 	req         *http.Request
 	matched     bool
-	rejected    bool // route shape matched, but its request validator rejected the value
 	wroteHeader bool
 	status      int
 	suppressed  bool
@@ -527,7 +497,7 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.wroteHeader = true
 	w.status = code
 	unmatched := !w.matched
-	suppress := code == http.StatusNotFound && (w.srv.notFound != nil || w.srv.strictSlash)
+	suppress := code == http.StatusNotFound && w.srv.notFound != nil
 	suppress = suppress || (code == http.StatusMethodNotAllowed && w.srv.methodNotAllowed != nil)
 	if suppress && unmatched {
 		if code == http.StatusMethodNotAllowed {
@@ -556,32 +526,12 @@ func (w *statusWriter) finish() {
 	if !w.suppressed {
 		return
 	}
-	if w.status == http.StatusNotFound && w.srv.strictSlash && !w.rejected {
-		if loc, ok := w.srv.strictSlashRedirect(w.req); ok {
-			w.Header().Del("Content-Type")
-			w.Header().Del("Content-Length")
-			w.Header().Del("X-Content-Type-Options")
-			http.Redirect(w.ResponseWriter, w.req, loc, http.StatusMovedPermanently)
-			return
-		}
-	}
 	var custom http.Handler
 	switch w.status {
 	case http.StatusNotFound:
 		custom = w.srv.notFound
 	case http.StatusMethodNotAllowed:
 		custom = w.srv.methodNotAllowed
-	}
-	if custom == nil {
-		if w.status == http.StatusMethodNotAllowed && w.allow != "" {
-			w.Header().Set("Allow", w.allow)
-		}
-		text := "404 page not found"
-		if w.status != http.StatusNotFound {
-			text = http.StatusText(w.status)
-		}
-		http.Error(w.ResponseWriter, text, w.status)
-		return
 	}
 	w.Header().Del("Content-Type")
 	w.Header().Del("Content-Length")
@@ -603,6 +553,7 @@ func (w *statusWriter) FlushError() error {
 	}
 	return err
 }
+
 func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
@@ -625,12 +576,14 @@ func (w *deferredWriter) WriteHeader(_ int) {
 	}
 	w.ResponseWriter.WriteHeader(w.code)
 }
+
 func (w *deferredWriter) Write(p []byte) (int, error) {
 	if !w.wrote {
 		w.WriteHeader(w.code)
 	}
 	return w.ResponseWriter.Write(p)
 }
+
 func (w *deferredWriter) finish() {
 	if !w.wrote {
 		w.WriteHeader(w.code)

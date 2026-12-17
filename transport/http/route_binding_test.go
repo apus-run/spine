@@ -129,7 +129,7 @@ func TestWithGRPCSinglePortDispatch(t *testing.T) {
 		return c.String(200, "http-ok")
 	})
 
-	if srv.Server.Protocols == nil || !srv.Server.Protocols.HTTP1() || !srv.Server.Protocols.HTTP2() || !srv.Server.Protocols.UnencryptedHTTP2() {
+	if srv.Protocols == nil || !srv.Protocols.HTTP1() || !srv.Protocols.HTTP2() || !srv.Protocols.UnencryptedHTTP2() {
 		t.Fatalf("expected HTTP1, HTTP2 and UnencryptedHTTP2 enabled on Protocols")
 	}
 
@@ -145,8 +145,12 @@ func TestWithGRPCSinglePortDispatch(t *testing.T) {
 		major       int
 		wantGRPC    bool
 	}{
-		{"application/grpc", 2, true}, {"application/grpc+proto", 2, true}, {"application/grpc; charset=utf-8", 2, true},
-		{"application/grpc-web+json", 1, false}, {"application/grpc-web+json", 2, false}, {"application/grpc-web-text+proto", 2, false},
+		{"application/grpc", 2, true},
+		{"application/grpc+proto", 2, true},
+		{"application/grpc; charset=utf-8", 2, true},
+		{"application/grpc-web+json", 1, false},
+		{"application/grpc-web+json", 2, false},
+		{"application/grpc-web-text+proto", 2, false},
 	} {
 		req := httptest.NewRequest("POST", "/pkg.Svc/Method", nil)
 		req.ProtoMajor = tc.major
@@ -259,7 +263,7 @@ func TestRejectedExactRoutesDoNotRedirect(t *testing.T) {
 	for _, custom := range []bool{false, true} {
 		s := NewServer()
 		if custom {
-			s = NewServer(NotFoundHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("rejected")) })))
+			s = NewServer(NotFoundHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("rejected")) })))
 		}
 		for _, p := range []string{"/items/{id:[0-9]+}", "/items/{id:[0-9]+}/"} {
 			s.Route("/").GET(p, func(c Context) error { return c.String(200, "ok") })
@@ -350,7 +354,8 @@ func TestGlobalFilterRunsBeforeProtocolDispatch(t *testing.T) {
 				}
 			}
 			if filters != 1 || w.Header().Get("X-Trace") != "filter" || w.Code != wantStatus || httpCalls != wantHTTP || grpcCalls != wantGRPC {
-				t.Errorf("type=%s reject=%t: filters=%d status=%d trace=%q HTTP=%d gRPC=%d", mediaType, reject, filters, w.Code, w.Header().Get("X-Trace"), httpCalls, grpcCalls)
+				t.Errorf("type=%s reject=%t: filters=%d status=%d trace=%q HTTP=%d gRPC=%d",
+					mediaType, reject, filters, w.Code, w.Header().Get("X-Trace"), httpCalls, grpcCalls)
 			}
 		}
 	}

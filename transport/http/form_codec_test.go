@@ -7,9 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
 	"github.com/apus-run/spine/v3/encoding"
 	"github.com/apus-run/spine/v3/encoding/form"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 type rejectingFormCodec struct{ encoding.Codec }

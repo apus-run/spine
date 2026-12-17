@@ -117,3 +117,12 @@ service PathFields {
     option (google.api.http) = {get:"/tail/{id=**}"};
   }
 }
+
+service Crossing {
+  rpc Post(GetRequest) returns (Reply) {
+    option (google.api.http) = {get:"/posts/{id}"};
+  }
+  rpc Latest(NameRequest) returns (Reply) {
+    option (google.api.http) = {get:"/{name}/latest"};
+  }
+}

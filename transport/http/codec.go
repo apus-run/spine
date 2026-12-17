@@ -35,12 +35,14 @@ type Redirector interface {
 	Redirect() (string, int)
 }
 
-type Request = http.Request
-type ResponseWriter = http.ResponseWriter
-type Flusher = http.Flusher
-type DecodeRequestFunc func(*http.Request, any) error
-type EncodeResponseFunc func(http.ResponseWriter, *http.Request, any) error
-type EncodeErrorFunc func(http.ResponseWriter, *http.Request, error)
+type (
+	Request            = http.Request
+	ResponseWriter     = http.ResponseWriter
+	Flusher            = http.Flusher
+	DecodeRequestFunc  func(*http.Request, any) error
+	EncodeResponseFunc func(http.ResponseWriter, *http.Request, any) error
+	EncodeErrorFunc    func(http.ResponseWriter, *http.Request, error)
+)
 
 // DefaultRequestVars decodes the request path wildcards into v lazily from Request.PathValue.
 func DefaultRequestVars(r *http.Request, v any) error {

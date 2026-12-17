@@ -57,6 +57,7 @@ func (w *responseWriter) WriteHeader(statusCode int) {
 		w.code = statusCode
 	}
 }
+
 func (w *responseWriter) Write(data []byte) (int, error) {
 	if !w.wrote {
 		w.wrote = true

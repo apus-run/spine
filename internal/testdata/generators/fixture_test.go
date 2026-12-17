@@ -939,3 +939,58 @@ func TestGeneratedStringPathFields(t *testing.T) {
 		}
 	}
 }
+
+type crossingService struct{}
+
+func (crossingService) Post(_ context.Context, req *GetRequest) (*Reply, error) {
+	return &Reply{Message: "post:" + req.GetId()}, nil
+}
+
+func (crossingService) Latest(_ context.Context, req *NameRequest) (*Reply, error) {
+	return &Reply{Message: "latest:" + req.GetName()}, nil
+}
+
+func TestGeneratedCrossingRoutes(t *testing.T) {
+	srv := spinehttp.NewServer()
+	RegisterCrossingHTTPServer(srv, crossingService{})
+	for path, want := range map[string]string{"/posts/latest": "post:latest", "/posts/42": "post:42", "/books/latest": "latest:books"} {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			t.Errorf("%s: %d %s, want %s", path, w.Code, w.Body.String(), want)
+		}
+	}
+}
+
+type publishProbe struct {
+	service
+	calls int
+}
+
+func (p *publishProbe) Publish(ctx context.Context, req *UpdateRequest) (*Reply, error) {
+	p.calls++
+	return p.service.Publish(ctx, req)
+}
+
+func TestGeneratedPublishRequiresBookID(t *testing.T) {
+	srv := spinehttp.NewServer()
+	probe := new(publishProbe)
+	RegisterFixtureHTTPServer(srv, probe)
+	for _, tc := range []struct {
+		suffix string
+		status int
+	}{
+		{":publish", 404}, {"%3Apublish", 404}, {":publish/", 404}, {"42:publish", 200},
+	} {
+		req := httptest.NewRequest("POST", "/v1/projects/acme/books/"+tc.suffix, strings.NewReader(`{"name":"projects/acme/books/body","title":"draft"}`))
+		req.Header.Set("Content-Type", "application/protojson")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		if w.Code != tc.status || (tc.status == 404 && probe.calls != 0) {
+			t.Fatalf("%s: status=%d calls=%d body=%s", tc.suffix, w.Code, probe.calls, w.Body.String())
+		}
+	}
+	if probe.calls != 1 {
+		t.Fatalf("Publish called %d times, want 1", probe.calls)
+	}
+}

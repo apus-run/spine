@@ -34,6 +34,13 @@ type headerRoute struct {
 	handler http.Handler
 }
 
+// Gorilla compares literals against the decoded URL.Path. Protect percent
+// signs when handing a manual route or mount prefix to ServeMux. Generated
+// ServeMux patterns already have their own escaping.
+func escapeRouteLiteral(p string) string {
+	return strings.ReplaceAll(p, "%", "%25")
+}
+
 // exactPattern maps trailing-slash exact registrations (including "/") to the
 // ServeMux "{$}" terminator so they match only that exact path, while subtree
 // matching remains the responsibility of HandlePrefix.
@@ -64,36 +71,6 @@ func patternWildcards(pattern string) []string {
 		i += j + 1
 	}
 	return names
-}
-
-// normalizePattern replaces wildcard names with placeholders so patterns
-// differing only in wildcard identifiers share a structural key.
-func normalizePattern(pattern string) string {
-	var b strings.Builder
-	for i := 0; i < len(pattern); {
-		c := pattern[i]
-		if c != '{' {
-			b.WriteByte(c)
-			i++
-			continue
-		}
-		j := strings.IndexByte(pattern[i:], '}')
-		if j < 0 {
-			b.WriteString(pattern[i:])
-			break
-		}
-		inner := pattern[i+1 : i+j]
-		switch {
-		case inner == "$":
-			b.WriteString("{$}")
-		case strings.HasSuffix(inner, "..."):
-			b.WriteString("{...}")
-		default:
-			b.WriteString("{}")
-		}
-		i += j + 1
-	}
-	return b.String()
 }
 
 // requestVars materializes one mutable map per matched request. Generated
@@ -153,7 +130,19 @@ func nativePathVars(r *http.Request) url.Values {
 // joinPath combines a route prefix and a relative path while preserving a
 // trailing slash on rel so subtree/exact-slash registrations survive composition.
 func joinPath(prefix, rel string) string {
-	p := path.Join(prefix, rel)
+	// A slash inside a constraint can be followed by a regex dot or an
+	// empty alternative. Hide only those slashes while cleaning literal paths.
+	var p string
+	if strings.Contains(prefix, "{") || strings.Contains(rel, "{") {
+		mask := "\x00"
+		for strings.Contains(prefix, mask) || strings.Contains(rel, mask) {
+			mask += "\x00"
+		}
+		p = path.Join(maskConstraintSlashes(prefix, mask), maskConstraintSlashes(rel, mask))
+		p = strings.ReplaceAll(p, mask, "/")
+	} else {
+		p = path.Join(prefix, rel)
+	}
 	if p == "/" {
 		return "/"
 	}
@@ -161,4 +150,23 @@ func joinPath(prefix, rel string) string {
 		p += "/"
 	}
 	return p
+}
+
+func maskConstraintSlashes(tpl, mask string) string {
+	var b strings.Builder
+	for {
+		start := strings.IndexByte(tpl, '{')
+		if start < 0 {
+			break
+		}
+		end := varEnd(tpl[start:])
+		if end < 0 {
+			break
+		}
+		b.WriteString(tpl[:start])
+		b.WriteString(strings.ReplaceAll(tpl[start:start+end+1], "/", mask))
+		tpl = tpl[start+end+1:]
+	}
+	b.WriteString(tpl)
+	return b.String()
 }

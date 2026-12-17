@@ -3,8 +3,10 @@ package legacymux
 
 import spinehttp "github.com/apus-run/spine/v3/transport/http"
 
-type Binding = spinehttp.PathBinding
-type Compiled = spinehttp.LegacyRoute
+type (
+	Binding  = spinehttp.PathBinding
+	Compiled = spinehttp.LegacyRoute
+)
 
 // Compile translates a legacy template into a ServeMux pattern and bindings.
 func Compile(tpl string) (*Compiled, error) { return spinehttp.CompileLegacyRoute(tpl) }
