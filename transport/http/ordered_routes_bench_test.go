@@ -100,6 +100,18 @@ func benchmarkNoContent(c Context) error {
 	return nil
 }
 
+func overlapPattern(mask, depth int) string {
+	p := "/api"
+	for j := range depth {
+		if mask&(1<<j) == 0 {
+			p += "/a"
+		} else {
+			p += fmt.Sprintf("/{p%d}", j)
+		}
+	}
+	return p + "/item"
+}
+
 // All ten segments match both the literal and the wildcard branches. Test
 // both branch orders, including a miss after the last common segment.
 func BenchmarkOverlappingRoutes(b *testing.B) {
@@ -114,15 +126,7 @@ func BenchmarkOverlappingRoutes(b *testing.B) {
 				if first == "wildcard" {
 					mask = count - i - 1
 				}
-				p := "/api"
-				for j := range depth {
-					if mask&(1<<j) == 0 {
-						p += "/a"
-					} else {
-						p += fmt.Sprintf("/{p%d}", j)
-					}
-				}
-				r.GET(p+"/item", benchmarkNoContent)
+				r.GET(overlapPattern(mask, depth), benchmarkNoContent)
 			}
 			b.Run(fmt.Sprintf("%s/%d", first, count), func(b *testing.B) { benchmarkDispatch(b, s, "GET", target, 204) })
 			if first == "literal" {
@@ -130,6 +134,112 @@ func BenchmarkOverlappingRoutes(b *testing.B) {
 				b.Run(fmt.Sprintf("sibling/%d", count), func(b *testing.B) { benchmarkDispatch(b, s, "GET", other, 404) })
 				b.Run(fmt.Sprintf("miss/%d", count), func(b *testing.B) { benchmarkDispatch(b, s, "GET", target+"/none", 404) })
 			}
+		}
+	}
+}
+
+// Unrelated registrations must not turn a deep 404 into a full traversal.
+// A wrong method matches all the paths but only adds GET and HEAD once.
+func BenchmarkOverlapMiss(b *testing.B) {
+	for _, count := range []int{16, 128, 1024} {
+		for _, extra := range []string{"none", "assets", "peer", "tails", "depths", "middle"} {
+			s := NewServer()
+			r := s.Route("/")
+			for i := range count {
+				pattern := overlapPattern(i, 10)
+				if extra == "middle" {
+					pattern = strings.TrimSuffix(pattern, "/item") + "/books/item"
+				}
+				if i >= count/2 {
+					switch extra {
+					case "tails":
+						pattern = strings.TrimSuffix(pattern, "/item") + "/second"
+					case "depths":
+						pattern = strings.TrimSuffix(pattern, "/item") + "/more/item"
+					}
+				}
+				r.GET(pattern, benchmarkNoContent)
+			}
+			switch extra {
+			case "assets":
+				s.HandlePrefix("/assets/", http.NotFoundHandler())
+			case "peer":
+				r.GET("/unrelated"+strings.Repeat("/b", 10)+"/other", benchmarkNoContent)
+			}
+			path := "/api" + strings.Repeat("/a", 10)
+			miss := path + "/other"
+			if extra == "middle" {
+				miss += "/item"
+			}
+			if extra == "depths" {
+				miss = path + "/z/z/item"
+			}
+			b.Run(fmt.Sprintf("%s/404/%d", extra, count), func(b *testing.B) { benchmarkDispatch(b, s, "GET", miss, 404) })
+			if extra == "none" {
+				b.Run(fmt.Sprintf("405/%d", count), func(b *testing.B) { benchmarkDispatch(b, s, "POST", path+"/item", 405) })
+			}
+		}
+	}
+}
+
+func BenchmarkRegexAnchors(b *testing.B) {
+	for _, count := range []int{16, 128, 1024} {
+		for _, tc := range []struct{ name, pattern, target string }{
+			{"embedded", "/api/{tenant:[a-z]+}/r%d-{id:[0-9]+}", "/api/acme/r%d-42"},
+			{"cross", "/api/{tenant:.+}/r%d/{id:[0-9]+}", "/api/acme/r%d/42"},
+			{"common", "/api/{tenant:.+}/resources/r%d/{id:[0-9]+}", "/api/acme/resources/r%d/42"},
+			{"partial", "/api/{tenant:[a-z]+}/books-{zone:[a-z]+}/r%d/{id:[0-9]+}", "/api/acme/books-uk/r%d/42"},
+			{"middle", "/api/{tenant:.+}/resources/r%d/books/{id:[0-9]+}", "/api/acme/resources/r%d/books/42"},
+			{"deep", "/api/{tenant:.+}/r%d/{id:[0-9]+}", "/api/eu/acme/sub/r%d/42"},
+		} {
+			s := NewServer()
+			r := s.Route("/")
+			for i := range count {
+				r.GET(fmt.Sprintf(tc.pattern, i), benchmarkNoContent)
+			}
+			path := fmt.Sprintf(tc.target, count-1)
+			b.Run(fmt.Sprintf("%s/hit/%d", tc.name, count), func(b *testing.B) { benchmarkDispatch(b, s, "GET", path, 204) })
+			b.Run(fmt.Sprintf("%s/miss/%d", tc.name, count), func(b *testing.B) { benchmarkDispatch(b, s, "GET", path+"x", 404) })
+			b.Run(fmt.Sprintf("%s/405/%d", tc.name, count), func(b *testing.B) { benchmarkDispatch(b, s, "POST", path, 405) })
+		}
+	}
+}
+
+func BenchmarkScopedAction(b *testing.B) {
+	for _, tc := range []struct{ name, prefix, target string }{
+		{"single", "/tenants/{tenant:[a-z]+}", "/tenants/acme"},
+		{"cross", "/tenants/{tenant:.+}", "/tenants/eu/acme"},
+	} {
+		s := NewServer(PathPrefix(tc.prefix))
+		r := s.Route("/v1")
+		for i := range 1024 {
+			path := fmt.Sprintf("/r%d/{id}", i)
+			r.POST(path, benchmarkNoContent)
+			r.HandleBindings("POST", path, RouteBinding{
+				Template: path + ":publish", Action: "publish",
+				Bindings: []PathBinding{{Field: "id", Segments: []string{"*"}, Wildcards: []string{"id"}}},
+				Handler:  benchmarkNoContent,
+			})
+		}
+		target := tc.target + "/v1/r1023/42"
+		b.Run(tc.name+"/hit", func(b *testing.B) { benchmarkDispatch(b, s, "POST", target+":publish", 204) })
+		b.Run(tc.name+"/miss", func(b *testing.B) { benchmarkDispatch(b, s, "POST", target+":invalid", 404) })
+		b.Run(tc.name+"/405", func(b *testing.B) { benchmarkDispatch(b, s, "PUT", target+":publish", 405) })
+	}
+}
+
+// Hold the route count fixed while varying the size of the request.
+// A repeated mount candidate and an encoded slash are both common in
+// resource names. Neither should cause a rescan of every path prefix.
+func BenchmarkScopedLongPath(b *testing.B) {
+	for _, n := range []int{32, 128, 512, 1024} {
+		for _, tc := range []struct{ name, scope, pattern, path string }{
+			{"encoded", "/tenants/{t:.+}", "/books/{id}", "/tenants/acme/books/" + strings.Repeat("p%2F", n) + "q"},
+			{"subtree", "/tenants/{t:.+}/v1", "/files/{rest...}", "/tenants/acme/v1" + strings.Repeat("/files", n) + "/q"},
+		} {
+			s := NewServer(PathPrefix(tc.scope))
+			s.Route("/").GET(tc.pattern, benchmarkNoContent)
+			b.Run(fmt.Sprintf("%s/%d", tc.name, n), func(b *testing.B) { benchmarkDispatch(b, s, "GET", tc.path, 204) })
 		}
 	}
 }

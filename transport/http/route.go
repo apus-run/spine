@@ -60,11 +60,12 @@ func patternWildcards(pattern string) []string {
 			i++
 			continue
 		}
-		j := strings.IndexByte(pattern[i:], '}')
+		j := varEnd(pattern[i:])
 		if j < 0 {
 			break
 		}
-		name := strings.TrimSuffix(pattern[i+1:i+j], "...")
+		name, _, _ := cutVar(pattern[i+1 : i+j])
+		name = strings.TrimSuffix(name, "...")
 		if name != "$" && name != "" {
 			names = append(names, name)
 		}

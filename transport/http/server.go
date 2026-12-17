@@ -101,6 +101,8 @@ type Server struct {
 	native           nativeIndex
 	regexRoutes      regexIndex
 	scope            *http.ServeMux
+	regexScope       *regexRoute
+	scopedTails      *nativeIndex
 	frozen           atomic.Bool
 	headerRoutes     []headerRoute
 	routes           []RouteInfo
@@ -125,7 +127,9 @@ func NewServer(opts ...ServerOption) *Server {
 	for _, o := range opts {
 		o(srv)
 	}
-	if prefix := strings.TrimSuffix(srv.prefix, "/"); prefix != "" {
+	if prefix := strings.TrimSuffix(srv.prefix, "/"); needsPathRegexp(prefix) {
+		srv.regexScope = compileRegexPrefix(prefix, nil)
+	} else if prefix != "" {
 		prefix = escapeRouteLiteral(prefix)
 		srv.scope = http.NewServeMux()
 		srv.scope.HandleFunc(prefix, srv.dispatch)
@@ -196,6 +200,14 @@ func (s *Server) HandleFunc(path string, h http.HandlerFunc) { s.register("", s.
 
 func (s *Server) HandlePrefix(prefix string, h http.Handler) {
 	full := s.fullPath(prefix)
+	if needsPathRegexp(full) {
+		s.assertNotFrozen()
+		route := compileRegexPrefix(full, h)
+		route.order = len(s.routes)
+		s.routes = append(s.routes, RouteInfo{Path: full})
+		s.regexRoutes.add(route)
+		return
+	}
 	if full == "/" || strings.HasSuffix(full, "/") {
 		s.registerPattern(full, h)
 		return
@@ -240,9 +252,16 @@ func (s *Server) register(method, p string, h http.Handler) {
 		panic("invalid route path \"\": empty")
 	}
 	entry := routeEntry{template: p, handler: h}
+	// A regex on the mount must not turn an ordinary child into a
+	// competing regex route. Keep it in the same slot as compiled actions.
+	if scope := s.regexScope; scope != nil {
+		if rel, ok := strings.CutPrefix(p, scope.template); ok && strings.HasPrefix(rel, "/") && !needsPathRegexp(rel) {
+			p = rel
+		}
+	}
 	if needsPathRegexp(p) {
 		validateMethod(method, p)
-		route, err := compilePathRegexp(method, p, entry, s.strictSlash)
+		route, err := compilePathRegexp(method, p, entry, s.strictSlash, false)
 		if err != nil {
 			panic(err)
 		}
@@ -282,11 +301,39 @@ func (s *Server) registerAction(method, patternPath, action string, entry routeE
 
 func (s *Server) attachSlot(method, pattern, action string, entry routeEntry) {
 	entry.order = len(s.routes)
-	slot := s.native.register(method, pattern, entry.order)
-	wildcards := patternWildcards(pattern)
+	// Reserve the mount names even when a manual registration creates
+	// the shared slot before generated bindings have been attached.
+	internal := pattern
+	if scope := s.regexScope; scope != nil {
+		var aliases map[string]string
+		internal, aliases = scopeBindingPattern(scope.template, pattern)
+		if len(aliases) != 0 && entry.prepare == nil {
+			entry.prepare = childVars(aliases)
+		}
+	}
+	index := &s.native
+	// When both sides can consume slashes only the joined expression
+	// determines the split. Keep these slots out of the fixed-depth tree.
+	if s.regexScope != nil && s.regexScope.boundary != nil && (strings.HasSuffix(internal, "...}") || strings.HasSuffix(internal, "/")) {
+		if s.scopedTails == nil {
+			s.scopedTails = new(nativeIndex)
+		}
+		index = s.scopedTails
+	}
+	slot := index.register(method, internal, entry.order)
+	if index == s.scopedTails && slot.plain == nil && slot.actions == nil {
+		s.regexRoutes.add(compileScopedTail(s.regexScope, slot, entry.order))
+	}
+	wildcards := patternWildcards(internal)
 	if !slices.Equal(wildcards, slot.wildcardNames) {
 		entry.wildcards = wildcards
 		entry.pattern = pattern
+	}
+	if scope := s.regexScope; scope != nil {
+		entry.pattern = scope.template + strings.TrimPrefix(pattern, method+" ")
+		if method != "" {
+			entry.pattern = method + " " + entry.pattern
+		}
 	}
 	if action == "" {
 		if slot.plain == nil {
@@ -313,6 +360,7 @@ type routeEntry struct {
 }
 
 type routeSlot struct {
+	methodBit     uint64
 	host          string
 	mux           *http.ServeMux
 	method        string
@@ -345,6 +393,10 @@ func (s *routeSlot) selectEntry(raw string) (*routeEntry, string) {
 }
 
 func (s *routeSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Only the native matcher receives a scope-relative URL.
+	if sw, ok := w.(*statusWriter); ok && sw.srv.regexScope != nil {
+		r.URL = sw.req.URL
+	}
 	last := s.lastWildcard()
 	entry, resource := s.selectEntry(r.PathValue(last))
 	if entry == nil {
@@ -446,7 +498,20 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sw := &statusWriter{ResponseWriter: w, srv: s, req: r}
-	if s.scope != nil {
+	if s.cleanRegexPath(sw, r) {
+		return
+	}
+	if scope := s.regexScope; scope != nil {
+		captures, scopeLen := scope.matchPrefix(r.URL.Path)
+		if captures == nil {
+			http.NotFound(sw, r)
+		} else {
+			for i, name := range scope.fields {
+				r.SetPathValue(name, captures[i+1])
+			}
+			s.dispatchScoped(sw, r, scopeLen)
+		}
+	} else if s.scope != nil {
 		s.scope.ServeHTTP(sw, r)
 	} else {
 		s.dispatch(sw, r)
@@ -455,6 +520,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
+	s.dispatchScoped(w, r, 0)
+}
+
+func (s *Server) dispatchScoped(w http.ResponseWriter, r *http.Request, scopeLen int) {
 	r.Pattern = "" // A prefix match alone is not a business route.
 	for _, hr := range s.headerRoutes {
 		values := r.Header.Values(hr.key)
@@ -472,7 +541,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.serveRoutes(w, r)
+	s.serveRoutes(w, r, scopeLen)
 }
 
 type statusWriter struct {

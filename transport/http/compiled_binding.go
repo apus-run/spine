@@ -118,3 +118,15 @@ func scopeBindingPattern(prefix, pattern string) (string, map[string]string) {
 	}
 	return strings.Join(parts, "/"), renamed
 }
+
+// A manual child can reuse a mount name. Keep Request.PathValue scoped
+// to the parent while Vars and BindVars expose the child's field.
+func childVars(aliases map[string]string) func(*http.Request) (*http.Request, bool) {
+	return func(r *http.Request) (*http.Request, bool) {
+		vars := nativePathVars(r)
+		for field, alias := range aliases {
+			vars.Set(field, r.PathValue(alias))
+		}
+		return r.WithContext(WithVars(r.Context(), vars)), true
+	}
+}

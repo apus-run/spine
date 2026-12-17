@@ -81,7 +81,13 @@ func (r *Router) HandlePrepared(method, pattern, action, tpl string, prepare fun
 		method = ""
 	}
 	prefix := r.srv.fullPath(r.prefix)
-	fullPattern := joinPath(escapeRouteLiteral(prefix), pattern)
+	// Regex scopes are checked before native dispatch. Keep generated
+	// patterns relative so escaped RPC segments keep ServeMux semantics.
+	mount := prefix
+	if r.srv.regexScope != nil {
+		mount = r.prefix
+	}
+	fullPattern := joinPath(escapeRouteLiteral(mount), pattern)
 	fullTemplate := joinPath(prefix, pattern)
 	if tpl != "" {
 		fullTemplate = joinPath(prefix, tpl)

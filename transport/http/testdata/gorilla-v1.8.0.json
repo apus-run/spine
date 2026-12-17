@@ -370,5 +370,103 @@
       {"method": "GET", "path": "/org/1/state/x", "status": 404},
       {"method": "GET", "path": "/org/12/state/a%2Fb", "status": 404}
     ]
+  },
+  {
+    "name": "canonical path before constraints and method",
+    "routes": ["POST /orders/{id:[0-9]+}"],
+    "requests": [
+      {"method": "GET", "path": "/orders/42%2F/?a=x%2By", "status": 301, "location": "/orders/42/?a=x%2By"},
+      {"method": "POST", "path": "/orders/bad%2f/", "status": 301, "location": "/orders/bad/"},
+      {"method": "POST", "path": "/orders/42%2F..%2Fbob", "status": 301, "location": "/orders/bob"},
+      {"method": "POST", "path": "/orders/%2e", "status": 301, "location": "/orders"},
+      {"method": "POST", "path": "/orders/42%2F..%2F43", "status": 301, "location": "/orders/43"},
+      {"method": "POST", "path": "/orders/1%2F..%2F%252F?x=1", "status": 301, "location": "/orders/%252F?x=1"}
+    ]
+  },
+  {
+    "name": "canonical path before mixed routing",
+    "routes": ["POST /a/{id}", "POST /a/{id:[0-9]+}"],
+    "requests": [
+      {"method": "POST", "path": "/a/42%2F..%2F43", "status": 301, "location": "/a/43"},
+      {"method": "POST", "path": "/a/42%2F/", "status": 301, "location": "/a/42/"},
+      {"method": "POST", "path": "/a/%2F", "status": 301, "location": "/a/"},
+      {"method": "POST", "path": "/a/42", "status": 200, "handler": 1, "vars": {"id": "42"}}
+    ]
+  },
+  {
+    "name": "overlapping embedded literals",
+    "routes": ["GET /api/{tenant:[a-z]+}/r1-{id:[0-9]+}", "GET /api/{tenant:.+}/r10-{id:[0-9]+}", "GET /api/{tenant:.+}/r{rest:[^/]+}"],
+    "requests": [
+      {"method": "GET", "path": "/api/us/r1-42", "status": 200, "handler": 1, "vars": {"id": "42", "tenant": "us"}},
+      {"method": "GET", "path": "/api/us/r10-42", "status": 200, "handler": 2, "vars": {"id": "42", "tenant": "us"}},
+      {"method": "GET", "path": "/api/eu/us/r10-42", "status": 200, "handler": 2, "vars": {"id": "42", "tenant": "eu/us"}},
+      {"method": "GET", "path": "/api/us/r1-a", "status": 200, "handler": 3, "vars": {"rest": "1-a", "tenant": "us"}},
+      {"method": "GET", "path": "/api/us/r1-42/", "status": 301, "location": "/api/us/r1-42"},
+      {"method": "GET", "path": "/api/us/a", "status": 404},
+      {"method": "PUT", "path": "/api/us/r10-42", "status": 405}
+    ]
+  },
+  {
+    "name": "multiple cross segment anchors",
+    "routes": ["GET /api/{tenant:.+}/books/{id:.+}", "GET /api/{tenant:.+}/users/{id:.+}", "GET /api/{rest:.*}"],
+    "requests": [
+      {"method": "GET", "path": "/api/us/users/alice/books/42", "status": 200, "handler": 1, "vars": {"id": "42", "tenant": "us/users/alice"}},
+      {"method": "GET", "path": "/api/a/books/b/books/c", "status": 200, "handler": 1, "vars": {"id": "c", "tenant": "a/books/b"}},
+      {"method": "GET", "path": "/api/a/books", "status": 200, "handler": 3, "vars": {"rest": "a/books"}},
+      {"method": "GET", "path": "/api/eu/fr/users/b", "status": 200, "handler": 2, "vars": {"id": "b", "tenant": "eu/fr"}},
+      {"method": "GET", "path": "/api/eu%2Ffr/books/a%2Fb", "status": 200, "handler": 1, "vars": {"id": "a/b", "tenant": "eu/fr"}},
+      {"method": "GET", "path": "/api/other", "status": 200, "handler": 3, "vars": {"rest": "other"}},
+      {"method": "PUT", "path": "/api/us/other", "status": 405}
+    ]
+  },
+  {
+    "name": "ranked literal candidates and ordered fallback",
+    "routes": ["GET /api/{t:.+}/resources/r0/books/{id:[0-9]+}", "GET /api/{t:.+}/resources/r1/books/{id:[0-9]+}", "GET /api/{t:.+}/resources/r1/books/{name:[a-z]+}", "POST /api/{t:.+}/resources/r1/books/{id:[0-9]+}", "GET /api/{rest:.*}"],
+    "requests": [
+      {"method": "GET", "path": "/api/acme/resources/r0/books/10", "status": 200, "handler": 1, "vars": {"id": "10", "t": "acme"}},
+      {"method": "GET", "path": "/api/eu/acme/resources/r1/books/10", "status": 200, "handler": 2, "vars": {"id": "10", "t": "eu/acme"}},
+      {"method": "GET", "path": "/api/uk/resources/r1/books/hello", "status": 200, "handler": 3, "vars": {"name": "hello", "t": "uk"}},
+      {"method": "GET", "path": "/api/us/resources/r1/books/r1", "status": 200, "handler": 5, "vars": {"rest": "us/resources/r1/books/r1"}},
+      {"method": "GET", "path": "/api/a/resources/r0/books/0/resources/r1/books/22", "status": 200, "handler": 2, "vars": {"id": "22", "t": "a/resources/r0/books/0"}},
+      {"method": "GET", "path": "/api/eu/resources/r1/books/1/?x=1", "status": 301, "location": "/api/eu/resources/r1/books/1?x=1"},
+      {"method": "POST", "path": "/api/us/resources/r1/books/42", "status": 200, "handler": 4, "vars": {"id": "42", "t": "us"}},
+      {"method": "POST", "path": "/api/us/resources/r1/books/hello", "status": 405},
+      {"method": "PUT", "path": "/api/us/resources/r1/books/hello", "status": 405}
+    ]
+  },
+  {
+    "name": "embedded prefix before distinguishing literal",
+    "routes": ["GET /api/{t:[a-z]+}/books-{z:[a-z]+}/r0/{id:[0-9]+}", "GET /api/{t:[a-z]+}/books-{z:[a-z]+}/r1/{id:[0-9]+}", "GET /api/{t:.+}/books-{z:[a-z]+}/r1/{id:[a-z]+}"],
+    "requests": [
+      {"method": "GET", "path": "/api/acme/books-eu/r1/42", "status": 200, "handler": 2, "vars": {"id": "42", "t": "acme", "z": "eu"}},
+      {"method": "GET", "path": "/api/acme/books-eu/r0/42", "status": 200, "handler": 1, "vars": {"id": "42", "t": "acme", "z": "eu"}},
+      {"method": "GET", "path": "/api/uk/acme/books-eu/r1/foo", "status": 200, "handler": 3, "vars": {"id": "foo", "t": "uk/acme", "z": "eu"}},
+      {"method": "GET", "path": "/api/acme/books-eu/r1/1x", "status": 404},
+      {"method": "GET", "path": "/api/acme/books-1/r0/1", "status": 404},
+      {"method": "GET", "path": "/api/acme/books-eu/r11/42", "status": 404},
+      {"method": "PUT", "path": "/api/acme/books-eu/r1/42", "status": 405}
+    ]
+  },
+  {
+    "name": "overlapping depths and tails",
+    "routes": ["GET /api/{x}/a/item", "GET /api/a/{y}/second", "POST /api/{x}/{y}/more/item", "PUT /api/{x}/{y}/{z}/second", "GET /api/a/b/{last}"],
+    "requests": [
+      {"method": "GET", "path": "/api/a/a/item", "status": 200, "handler": 1, "vars": {"x": "a"}},
+      {"method": "GET", "path": "/api/a/a/second", "status": 200, "handler": 2, "vars": {"y": "a"}},
+      {"method": "GET", "path": "/api/a/a/other", "status": 404},
+      {"method": "GET", "path": "/api/a/b/other", "status": 200, "handler": 5, "vars": {"last": "other"}},
+      {"method": "GET", "path": "/api/a/a/more/item", "status": 405},
+      {"method": "PUT", "path": "/api/a/a/more/second", "status": 200, "handler": 4, "vars": {"x": "a", "y": "a", "z": "more"}},
+      {"method": "POST", "path": "/api/a/a/more/item", "status": 200, "handler": 3, "vars": {"x": "a", "y": "a"}},
+      {"method": "PUT", "path": "/api/a/a/z/z/item", "status": 404},
+      {"method": "GET", "path": "/api/a/a/%69tem", "status": 200, "handler": 1, "vars": {"x": "a"}}
+    ]
+  },
+  {
+    "name": "encoded separator in a constrained intermediate field",
+    "routes": ["GET /x/{id:[[:alpha:]]+}/details", "GET /x/{id}/details"],
+    "requests": [
+      {"method": "GET", "path": "/x/%2F/details", "status": 301, "location": "/x/details"}
+    ]
   }
 ]
