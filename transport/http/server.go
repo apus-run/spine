@@ -98,11 +98,10 @@ type Server struct {
 
 	strictSlash      bool
 	prefix           string
-	native           nativeIndex
+	native           muxRouter
 	regexRoutes      regexIndex
 	scope            *http.ServeMux
 	regexScope       *regexRoute
-	scopedTails      *nativeIndex
 	frozen           atomic.Bool
 	headerRoutes     []headerRoute
 	routes           []RouteInfo
@@ -301,8 +300,6 @@ func (s *Server) registerAction(method, patternPath, action string, entry routeE
 
 func (s *Server) attachSlot(method, pattern, action string, entry routeEntry) {
 	entry.order = len(s.routes)
-	// Reserve the mount names even when a manual registration creates
-	// the shared slot before generated bindings have been attached.
 	internal := pattern
 	if scope := s.regexScope; scope != nil {
 		var aliases map[string]string
@@ -311,19 +308,7 @@ func (s *Server) attachSlot(method, pattern, action string, entry routeEntry) {
 			entry.prepare = childVars(aliases)
 		}
 	}
-	index := &s.native
-	// When both sides can consume slashes only the joined expression
-	// determines the split. Keep these slots out of the fixed-depth tree.
-	if s.regexScope != nil && s.regexScope.boundary != nil && (strings.HasSuffix(internal, "...}") || strings.HasSuffix(internal, "/")) {
-		if s.scopedTails == nil {
-			s.scopedTails = new(nativeIndex)
-		}
-		index = s.scopedTails
-	}
-	slot := index.register(method, internal, entry.order)
-	if index == s.scopedTails && slot.plain == nil && slot.actions == nil {
-		s.regexRoutes.add(compileScopedTail(s.regexScope, slot, entry.order))
-	}
+	slot := s.native.register(method, internal, entry.template)
 	wildcards := patternWildcards(internal)
 	if !slices.Equal(wildcards, slot.wildcardNames) {
 		entry.wildcards = wildcards
@@ -360,12 +345,12 @@ type routeEntry struct {
 }
 
 type routeSlot struct {
-	methodBit     uint64
 	host          string
-	mux           *http.ServeMux
 	method        string
 	pattern       string
 	wildcardNames []string
+	prefixSegs    int
+	isSubtree     bool
 	plain         *routeEntry
 	actions       map[string]*routeEntry
 }
@@ -412,9 +397,13 @@ func (s *routeSlot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.SetPathValue(entry.wildcards[0], r.PathValue(s.wildcardNames[0]))
 		}
 	} else if n > 1 {
-		vals := make([]string, n)
+		var stack [4]string
+		vals := stack[:0]
+		if n > len(stack) {
+			vals = make([]string, 0, n)
+		}
 		for i := range n {
-			vals[i] = r.PathValue(s.wildcardNames[i])
+			vals = append(vals, r.PathValue(s.wildcardNames[i]))
 		}
 		for i, name := range entry.wildcards {
 			if name != s.wildcardNames[i] {

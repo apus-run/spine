@@ -13,6 +13,40 @@ import (
 
 const segmentExpression = "[^/]+"
 
+// regexMatch collects the best RE2 regex route match and allowed methods.
+type regexMatch struct {
+	method       string
+	route        *regexRoute
+	captures     []string
+	redirect     bool
+	explicitHead bool
+	allow        []string
+}
+
+func (m *regexMatch) accepts(method string) bool {
+	return method == "" || method == m.method || (method == http.MethodGet && m.method == http.MethodHead)
+}
+
+func (m *regexMatch) precedes(order int, explicitHead bool) bool {
+	if m.route == nil {
+		return false
+	}
+	if m.explicitHead != explicitHead {
+		return m.explicitHead
+	}
+	return m.route.order <= order
+}
+
+func (m *regexMatch) allowMethod(method string) {
+	if m.route != nil || slices.Contains(m.allow, method) {
+		return
+	}
+	m.allow = append(m.allow, method)
+	if method == http.MethodGet && !slices.Contains(m.allow, http.MethodHead) {
+		m.allow = append(m.allow, http.MethodHead)
+	}
+}
+
 // The index only rules out impossible candidates. The compiled full-path
 // expression remains responsible for validation and capture semantics.
 type regexIndex struct {
@@ -38,9 +72,7 @@ func (idx *regexIndex) add(route *regexRoute) {
 		idx.root = &regexNode{first: route.order}
 		idx.exact = make(map[string]bool)
 	}
-	if route.slot == nil {
-		idx.exact[route.method+" "+route.template] = true
-	}
+	idx.exact[route.method+" "+route.template] = true
 	node := idx.root
 	node.hasHead = node.hasHead || route.method == http.MethodHead
 	literal, _, _ := strings.Cut(route.template, "{")
@@ -63,7 +95,7 @@ func (idx *regexIndex) add(route *regexRoute) {
 	}
 	// A required suffix narrows a dynamic namespace. Check the whole
 	// indexed expression instead of claiming every sibling of /api/.
-	if route.slot == nil && len(route.fields) == 1 && strings.HasSuffix(strings.TrimSuffix(route.template, "/"), "}") {
+	if len(route.fields) == 1 && strings.HasSuffix(strings.TrimSuffix(route.template, "/"), "}") {
 		idx.addNamespace(literal)
 	} else {
 		idx.dynamic = true
@@ -79,6 +111,14 @@ func (idx *regexIndex) add(route *regexRoute) {
 		node.anchors.add(route)
 		route.anchors = nil
 		return
+	}
+	// F9: detect unreachable same-shape route shadowed by an earlier
+	// unconstrained catch-all regex on the exact same node and method.
+	for _, existing := range node.routes {
+		if existing.unconstrained && existing.method == route.method && existing.shape == route.shape {
+			loc := callerLocation()
+			panic(fmt.Sprintf("http: unreachable route %q at %s: shadowed by earlier unconstrained route %q", route.template, loc, existing.template))
+		}
 	}
 	node.routes = append(node.routes, route)
 }
@@ -111,9 +151,9 @@ func (idx *regexIndex) addNamespace(literal string) {
 	}
 }
 
-func (idx *regexIndex) covers(path string) bool {
+func (idx *regexIndex) covers(p string) bool {
 	node := idx.root
-	for rest := path; node != nil && strings.HasPrefix(rest, "/"); {
+	for rest := p; node != nil && strings.HasPrefix(rest, "/"); {
 		if node.namespace {
 			return true
 		}
@@ -132,16 +172,11 @@ func (idx *regexIndex) covers(path string) bool {
 	if !idx.dynamic {
 		return false
 	}
-	// Reuse the normal index for leading variables. Either a handler or a
-	// method mismatch proves the path is covered, regardless of method.
-	var probe routeMatch
-	idx.root.match(&probe, path, path, idx.exact)
-	return probe.entry != nil || len(probe.allow) != 0
+	var probe regexMatch
+	idx.root.match(&probe, p, p, idx.exact)
+	return probe.route != nil || len(probe.allow) != 0
 }
 
-// Check the original segment layout before a decoded slash becomes
-// another separator. A constraint failure must still redirect a dirty
-// /x/{id}/details request, but /x/{id}/assets cannot claim it.
 func (node *regexNode) coversShape(escaped string) bool {
 	if node == nil {
 		return false
@@ -159,8 +194,6 @@ func (node *regexNode) coversShape(escaped string) bool {
 
 func (s *Server) cleanRegexPath(w http.ResponseWriter, r *http.Request) bool {
 	idx := &s.regexRoutes
-	// When RawPath is empty the escaped-path cleaner already sees all
-	// separators and dot segments. A regex scope must clean before headers.
 	if s.regexScope == nil && (idx.root == nil || r.URL.RawPath == "") {
 		return false
 	}
@@ -180,15 +213,15 @@ func (s *Server) cleanRegexPath(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (node *regexNode) match(best *routeMatch, path, rest string, exact map[string]bool) {
+func (node *regexNode) match(best *regexMatch, p, rest string, exact map[string]bool) {
 	if best.precedes(node.first, best.method == http.MethodHead && node.hasHead) {
 		return
 	}
 	if len(node.routes) != 0 {
-		best.matchRegex(node.routes, path, exact)
+		best.matchRegex(node.routes, p, exact)
 	}
 	if node.anchors != nil {
-		node.anchors.match(best, path, rest, exact)
+		node.anchors.match(best, p, rest, exact)
 	}
 	if rest == "" || rest[0] != '/' {
 		return
@@ -197,51 +230,46 @@ func (node *regexNode) match(best *routeMatch, path, rest string, exact map[stri
 	rest = rest[1+len(seg):]
 	literal, wildcard := node.literals[seg], node.wildcard
 	if wildcard != nil && (literal == nil || wildcard.first < literal.first) {
-		wildcard.match(best, path, rest, exact)
+		wildcard.match(best, p, rest, exact)
 		wildcard = nil
 	}
 	if literal != nil {
-		literal.match(best, path, rest, exact)
+		literal.match(best, p, rest, exact)
 	}
 	if wildcard != nil {
-		wildcard.match(best, path, rest, exact)
+		wildcard.match(best, p, rest, exact)
 	}
 }
 
-func (best *routeMatch) matchRegex(routes []*regexRoute, path string, exact map[string]bool) {
+func (best *regexMatch) matchRegex(routes []*regexRoute, p string, exact map[string]bool) {
 	for _, route := range routes {
-		if best.method != http.MethodHead && best.entry != nil && best.entry.order < route.order {
+		if best.method != http.MethodHead && best.route != nil && best.route.order < route.order {
 			break
 		}
 		head := route.method == http.MethodHead
 		if best.precedes(route.order, head) {
 			continue
 		}
-		if route.slot != nil {
-			route.matchScopedTail(best, path)
-			continue
-		}
-		redirect := route.strict && path != "/" && strings.HasSuffix(path, "/") != strings.HasSuffix(route.template, "/")
+		redirect := route.strict && p != "/" && strings.HasSuffix(p, "/") != strings.HasSuffix(route.template, "/")
 		if redirect && exact[route.twin] {
 			continue
 		}
 		if !best.accepts(route.method) {
-			if best.entry == nil && route.re.MatchString(path) {
+			if best.route == nil && route.re.MatchString(p) {
 				best.allowMethod(route.method)
 			}
 			continue
 		}
-		captures := route.re.FindStringSubmatch(path)
+		captures := route.re.FindStringSubmatch(p)
 		if captures == nil {
 			continue
 		}
-		best.entry, best.regex, best.captures = &route.routeEntry, route, captures
+		best.route, best.captures = route, captures
 		best.explicitHead, best.redirect = head, redirect
 	}
 }
 
-// A constraint can only be indexed as one segment when every possible
-// match excludes '/'. Character classes include escaped and Unicode ranges.
+// canMatchSlash reports whether a parsed regex constraint can match '/'.
 func canMatchSlash(re *syntax.Regexp) bool {
 	switch re.Op {
 	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
@@ -258,21 +286,20 @@ func canMatchSlash(re *syntax.Regexp) bool {
 	return slices.ContainsFunc(re.Sub, canMatchSlash)
 }
 
-// A Gorilla template matches the entire decoded path, not an isolated
-// ServeMux segment. RE2 handles separators, adjacent fields and alternation.
+// regexRoute represents a route whose path requires RE2 matching (colon
+// constraints, embedded segment variables, or cross-segment regexes).
 type regexRoute struct {
 	routeEntry
-	complete bool           // every segment has an entry in the forward index
-	slot     *routeSlot     // native multi-segment child of a variable-depth scope
-	parent   *regexp.Regexp // original prefix expression for parent captures
-	boundary *regexp.Regexp // alternative child boundaries for a variable-depth mount
-	method   string
-	re       *regexp.Regexp
-	fields   []string
-	prefix   []string    // complete segments before the first unsupported constraint
-	anchors  []anchorKey // required literals beyond the forward index
-	strict   bool
-	twin     string
+	complete      bool // every segment has an entry in the forward index
+	unconstrained bool // true when all variables are unconstrained (e.g. [^/]+ or .*)
+	shape         string
+	method        string
+	re            *regexp.Regexp
+	fields        []string
+	prefix        []string    // complete segments before the first unsupported constraint
+	anchors       []anchorKey // required literals beyond the forward index
+	strict        bool
+	twin          string
 }
 
 func needsPathRegexp(tpl string) bool {
@@ -290,8 +317,6 @@ func needsPathRegexp(tpl string) bool {
 			return true
 		}
 		tpl = tpl[start+end+1:]
-		// A hand-written suffix is a literal part of the Gorilla template.
-		// Google resource templates retain their compiled action dispatch.
 		if tpl != "" && tpl[0] != '/' && (sep != '=' || tpl[0] != ':' || !isIdent(tpl[1:], false)) {
 			return true
 		}
@@ -310,7 +335,7 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 	if !strings.HasPrefix(tpl, "/") {
 		return nil, fmt.Errorf("invalid route path %q: missing leading slash", tpl)
 	}
-	route := &regexRoute{method: method, routeEntry: entry, strict: strict}
+	route := &regexRoute{method: method, routeEntry: entry, strict: strict, unconstrained: true}
 	if strict {
 		if strings.HasSuffix(tpl, "/") {
 			tpl = strings.TrimSuffix(tpl, "/")
@@ -320,8 +345,7 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 		}
 	}
 	indexing := true
-	variableDepth := false
-	var expr strings.Builder
+	var expr, shape strings.Builder
 	expr.WriteByte('^')
 	for rest := tpl; rest != ""; {
 		i := strings.IndexAny(rest, "{}")
@@ -329,8 +353,8 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 			i = len(rest)
 		}
 		literal := rest[:i]
+		shape.WriteString(literal)
 		if indexing {
-			// An embedded variable (img-{id}) must stay at its parent.
 			complete := literal
 			if i < len(rest) && !strings.HasSuffix(literal, "/") {
 				complete = literal[:strings.LastIndexByte(literal, '/')+1]
@@ -343,8 +367,6 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 				}
 			}
 		} else {
-			// The part before the first slash can be a variable's suffix.
-			// Later complete segments and partial prefixes are all mandatory.
 			for _, after, ok := strings.Cut(literal, "/"); ok; {
 				var part string
 				part, after, ok = strings.Cut(after, "/")
@@ -367,6 +389,7 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 			switch {
 			case name == "$" && end+1 == len(rest):
 				route.strict = false
+				shape.WriteString("{$}")
 				rest = rest[end+1:]
 				continue
 			case strings.HasSuffix(name, "..."):
@@ -377,28 +400,32 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 				route.strict = false
 				indexing = false
 				pattern = ".*"
-				variableDepth = true
+				shape.WriteString("{_...}")
 			default:
 				pattern = segmentExpression
+				shape.WriteString("{_}")
 			}
 		}
 		if name == "" || pattern == "" {
 			return nil, fmt.Errorf("invalid route path %q: missing field or constraint", tpl)
 		}
 		if sep == ':' {
-			// Validate each expression independently so unbalanced groups
-			// cannot accidentally span two template variables.
 			parsed, err := syntax.Parse(pattern, syntax.Perl)
 			if err != nil {
 				return nil, fmt.Errorf("invalid route path %q: %w", tpl, err)
 			}
+			if pattern != segmentExpression && pattern != ".*" {
+				route.unconstrained = false
+			}
 			if canMatchSlash(parsed) {
-				variableDepth = true
 				indexing = false
+				shape.WriteString("{_...}")
+			} else {
+				shape.WriteString("{_}")
 			}
 		}
 		if sep == '=' {
-			variableDepth = true
+			route.unconstrained = false
 			indexing = false
 			parts := strings.Split(pattern, "/")
 			for j, seg := range parts {
@@ -415,6 +442,7 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 				}
 			}
 			pattern = strings.Join(parts, "/")
+			shape.WriteString("{_...}")
 		}
 		if indexing && (end+1 == len(rest) || rest[end+1] == '/') {
 			route.prefix = append(route.prefix, "")
@@ -432,20 +460,6 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 	}
 	if prefix {
 		if !strings.HasSuffix(tpl, "/") {
-			if variableDepth {
-				boundary, err := regexp.Compile(expr.String() + "/$")
-				if err != nil {
-					return nil, err
-				}
-				route.boundary = boundary
-			}
-			if entry.handler == nil {
-				parent, err := regexp.Compile(expr.String())
-				if err != nil {
-					return nil, err
-				}
-				route.parent = parent
-			}
 			expr.WriteString("(?:/|$)")
 		}
 	} else {
@@ -459,15 +473,48 @@ func compilePathRegexp(method, tpl string, entry routeEntry, strict, prefix bool
 		return nil, fmt.Errorf("invalid route path %q: use non-capturing groups (?:...) in constraints", tpl)
 	}
 	route.complete = indexing && !prefix
+	route.shape = shape.String()
 	route.re = re
 	return route, nil
+}
+
+func (route *regexRoute) matchPrefix(p string) ([]string, int) {
+	captures := route.re.FindStringSubmatch(p)
+	if captures == nil {
+		return nil, 0
+	}
+	return captures, len(strings.TrimSuffix(captures[0], "/"))
+}
+
+// scopeSuffix advances escaped by scopeLen decoded bytes so %2F inside a
+// child parameter stays a single ServeMux segment.
+func scopeSuffix(escaped string, scopeLen int) string {
+	for range scopeLen {
+		if len(escaped) == 0 {
+			break
+		}
+		if escaped[0] == '%' && len(escaped) >= 3 {
+			escaped = escaped[3:]
+		} else {
+			escaped = escaped[1:]
+		}
+	}
+	if strings.HasPrefix(escaped, "%") && len(escaped) >= 3 {
+		return "/" + escaped[3:]
+	}
+	if escaped == "" {
+		return "/"
+	}
+	return escaped
+}
+
+func relativeRequest(r *http.Request, escaped string) *http.Request {
+	return shallowRequestWithPath(r, escaped)
 }
 
 func (route *regexRoute) serveMatch(w http.ResponseWriter, r *http.Request, captures []string, scope *regexRoute) {
 	vars := make(url.Values, len(route.fields))
 	for i, name := range route.fields {
-		// The prefix and child capture independently. Never replace a
-		// parent PathValue when a child reuses the same field name.
 		if scope != nil && slices.Contains(scope.fields, name) {
 			value := captures[i+1]
 			if i < len(scope.fields) {

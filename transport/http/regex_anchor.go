@@ -68,7 +68,7 @@ func (a *regexAnchor) insert(text string) *regexAnchor {
 	return a
 }
 
-func (a *regexAnchor) match(best *routeMatch, path, rest string, exact map[string]bool) {
+func (a *regexAnchor) match(best *regexMatch, path, rest string, exact map[string]bool) {
 	// Evaluate each bucket at most once on paths with repeated segments.
 	// Several anchors can occur on the same path. Keep the common case
 	// on the stack and bound the linear search for long paths.

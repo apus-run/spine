@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/apus-run/spine/v3/transport"
@@ -248,11 +249,15 @@ func TestProbeB9_WalkSkipsNoMethod(t *testing.T) {
 	}
 }
 
+var probeB10Once sync.Once
+
 // B-10: unmatched requests no longer delegate to http.DefaultServeMux.
 func TestProbeB10_DefaultServeMuxDelegation(t *testing.T) {
 	const probePath = "/__spine_probe_defmux__"
-	http.DefaultServeMux.HandleFunc(probePath, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("defmux"))
+	probeB10Once.Do(func() {
+		http.DefaultServeMux.HandleFunc(probePath, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("defmux"))
+		})
 	})
 	srv := NewServer()
 	w := probeDo(srv, http.MethodGet, probePath, nil)
