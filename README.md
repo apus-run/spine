@@ -43,9 +43,9 @@ Spine is a lightweight Go framework for building cloud-native microservices. It 
 ### Install the CLI
 
 ```shell
-go install github.com/apus-run/spine/cmd/spine/v3@v3.1.0
-go install github.com/apus-run/spine/cmd/protoc-gen-go-http/v3@v3.1.0
-go install github.com/apus-run/spine/cmd/protoc-gen-go-errors/v3@v3.1.0
+go install github.com/apus-run/spine/cmd/spine/v3@v3.2.1
+go install github.com/apus-run/spine/cmd/protoc-gen-go-http/v3@v3.2.1
+go install github.com/apus-run/spine/cmd/protoc-gen-go-errors/v3@v3.2.1
 spine upgrade
 ```
 

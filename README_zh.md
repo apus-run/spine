@@ -43,9 +43,9 @@ Spine 是一套轻量级 Go 微服务框架，围绕传输、Middleware、注册
 ### 安装 CLI
 
 ```shell
-go install github.com/apus-run/spine/cmd/spine/v3@v3.1.0
-go install github.com/apus-run/spine/cmd/protoc-gen-go-http/v3@v3.1.0
-go install github.com/apus-run/spine/cmd/protoc-gen-go-errors/v3@v3.1.0
+go install github.com/apus-run/spine/cmd/spine/v3@v3.2.1
+go install github.com/apus-run/spine/cmd/protoc-gen-go-http/v3@v3.2.1
+go install github.com/apus-run/spine/cmd/protoc-gen-go-errors/v3@v3.2.1
 spine upgrade
 ```
 
