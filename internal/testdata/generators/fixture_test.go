@@ -950,16 +950,20 @@ func (crossingService) Latest(_ context.Context, req *NameRequest) (*Reply, erro
 	return &Reply{Message: "latest:" + req.GetName()}, nil
 }
 
-func TestGeneratedCrossingRoutes(t *testing.T) {
+func TestGeneratedCrossingRouteConflict(t *testing.T) {
 	srv := spinehttp.NewServer()
-	RegisterCrossingHTTPServer(srv, crossingService{})
-	for path, want := range map[string]string{"/posts/latest": "post:latest", "/posts/42": "post:42", "/books/latest": "latest:books"} {
-		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
-		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
-			t.Errorf("%s: %d %s, want %s", path, w.Code, w.Body.String(), want)
+	defer func() {
+		message, ok := recover().(string)
+		if !ok {
+			t.Fatal("expected a diagnostic for conflicting generated routes")
 		}
-	}
+		for _, part := range []string{"route conflict", "/posts/{id}", "/{name}/latest", "fixture_http.pb.go:"} {
+			if !strings.Contains(message, part) {
+				t.Errorf("conflict diagnostic %q missing %q", message, part)
+			}
+		}
+	}()
+	RegisterCrossingHTTPServer(srv, crossingService{})
 }
 
 type publishProbe struct {
